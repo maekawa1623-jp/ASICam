@@ -108,6 +108,13 @@ Public Class ASI_SDK
     Public Shared Function ASIGetCameraProperty(ByRef pASICameraInfo As ASI_CAMERA_INFO, ByVal iCameraIndex As Integer) As Integer
     End Function
 
+    ' 💡【修正】カメラ「ID」から情報を取得する版。
+    ' ASIGetCameraProperty の第2引数は「インデックス（0〜台数-1）」なので、
+    ' 接続後に CameraID で問い合わせる場合はこちらを使う（複数台接続時の取り違え防止）
+    <DllImport(DLL_PATH, CallingConvention:=CallingConvention.Cdecl)>
+    Public Shared Function ASIGetCameraPropertyByID(ByVal iCameraID As Integer, ByRef pASICameraInfo As ASI_CAMERA_INFO) As Integer
+    End Function
+
     ' --- ASI_SDK.vb への追加 ---
     <DllImport(DLL_PATH, CallingConvention:=CallingConvention.Cdecl)>
     Public Shared Function ASIGetControlValue(ByVal iCameraID As Integer, ByVal ControlType As ASI_CONTROL_TYPE, ByRef plValue As Integer, ByRef pbAuto As Integer) As Integer ' [cite: 233]

@@ -5,9 +5,22 @@ Public Class FrmMain
     ' 💡 最初は空っぽにしておき、必要な時だけ生成します
     Private previewForm As FrmPreview = Nothing
 
+    ' 💡【修正版で追加】プレビュー描画中フラグ（0=空き, 1=描画待ち/描画中）
+    '   UIが追いつかない時にフレームが無制限にキューへ溜まり、メモリが急増するのを防ぐ
+    Private _previewBusy As Integer = 0
+
+    ' 💡【修正版で追加】タイトルの元の文字列（エンコーダ切り替え表示用）
+    Private _baseTitle As String = ""
+
+    ' 💡【修正版で追加】コンボボックスの行番号 → SDKのカメラインデックス の対応表
+    '   （情報取得に失敗したカメラを飛ばすと、行番号とインデックスがずれるため）
+    Private _cameraIndexMap As New List(Of Integer)()
+
     ' ★ デザイナーバグの元凶だったカメラ関連 of 変数宣言はすべて BasFunction へ引っ越し済みです。
 
     Private Sub FrmMain_Load(sender As Object, e As EventArgs) Handles MyBase.Load
+
+        _baseTitle = Me.Text
 
         ' 起動時にカメラリストを自動取得
         RefreshCameraList()
@@ -81,6 +94,7 @@ Public Class FrmMain
         If ChkShowPreview.Checked Then
             ' 💡 チェックされたら、その瞬間に新しくフォームを生成
             previewForm = New FrmPreview()
+            System.Threading.Interlocked.Exchange(_previewBusy, 0)
 
             ' 💡 プレビュー画面の「×ボタン」が押された時、勝手にクラッシュしないようイベントを監視
             AddHandler previewForm.FormClosing, AddressOf PreviewForm_FormClosing
@@ -98,19 +112,73 @@ Public Class FrmMain
 
 
     Private Sub FrmMain_FormClosing(sender As Object, e As FormClosingEventArgs) Handles Me.FormClosing
-        ' メイン画面が閉じられる時は、プレビュー画面も解放する
+        TmrUIUpdate.Enabled = False
+
+        ' 💡【修正】先にイベントを外してから、プレビュー画面を解放する
+        '   （逆順だと、解放済みのプレビューへ描画しようとして例外になる）
+        UnhookCameraEvents()
+
         If previewForm IsNot Nothing Then
+            RemoveHandler previewForm.FormClosing, AddressOf PreviewForm_FormClosing
             previewForm.Dispose()
+            previewForm = Nothing
         End If
 
-        ' 安全のため、アプリ終了時に映像イベントハンドラを解除
+        ' 💡【修正】カメラを正しく切断する
+        '   以前は ASICloseCamera が呼ばれず、冷却カメラは冷却ONのまま残っていた。
+        '   Disconnect の中で録画 FFmpeg も自然終了させるので、最後の録画ファイルも壊れない。
+        If CamID <> -1 Then
+            Try
+                TurnOffCoolerIfNeeded()
+                ZWOCam.Disconnect()
+            Catch ex As Exception
+            End Try
+            CamID = -1
+        End If
+
+        ' アプリ終了時、自分で起動した RTSP サーバーが残っていたら終了させる
+        StopRtspServerIfOwned()
+    End Sub
+
+    ' ==========================================================
+    ' 💡【修正版で追加】カメラ関連イベントの結合・解除をまとめる
+    ' ==========================================================
+    Private Sub HookCameraEvents()
+        AddHandler ZWOCam.FrameArrived, AddressOf ZWOCam_FrameArrived
+        AddHandler ZWOCam.DiskSpaceCritical, AddressOf ZWOCam_DiskSpaceCritical
+        AddHandler ZWOCam.CaptureStalled, AddressOf ZWOCam_CaptureStalled
+        AddHandler ZWOCam.EncoderFallback, AddressOf ZWOCam_EncoderFallback
+    End Sub
+
+    Private Sub UnhookCameraEvents()
         RemoveHandler ZWOCam.FrameArrived, AddressOf ZWOCam_FrameArrived
+        RemoveHandler ZWOCam.DiskSpaceCritical, AddressOf ZWOCam_DiskSpaceCritical
+        RemoveHandler ZWOCam.CaptureStalled, AddressOf ZWOCam_CaptureStalled
+        RemoveHandler ZWOCam.EncoderFallback, AddressOf ZWOCam_EncoderFallback
+    End Sub
 
-        ' ★ FrmMain_FormClosing の中に追記
-        ' アプリ終了時にRTSPサーバーが残っていたら確実に息の根を止める安全弁
-        If BasFunction._rtspServerProcess IsNot Nothing Then
-            Try : BasFunction._rtspServerProcess.Kill() : Catch : End Try
+    ' 💡【修正版で追加】冷却カメラは切断前に冷却をOFFにする
+    Private Sub TurnOffCoolerIfNeeded()
+        If CamID <> -1 AndAlso HasCooler Then
+            ASI_SDK.ASISetControlValue(CamID, ASI_SDK.ASI_CONTROL_TYPE.ASI_COOLER_ON, 0, 0)
         End If
+    End Sub
+
+    ' 💡【修正版で追加】このアプリが起動した mediamtx だけを終了させる
+    Private Sub StopRtspServerIfOwned()
+        Try
+            If BasFunction._rtspServerOwned AndAlso BasFunction._rtspServerProcess IsNot Nothing AndAlso
+               Not BasFunction._rtspServerProcess.HasExited Then
+                BasFunction._rtspServerProcess.Kill()
+            End If
+        Catch ex As Exception
+        Finally
+            If BasFunction._rtspServerProcess IsNot Nothing Then
+                Try : BasFunction._rtspServerProcess.Dispose() : Catch : End Try
+            End If
+            BasFunction._rtspServerProcess = Nothing
+            BasFunction._rtspServerOwned = False
+        End Try
     End Sub
 
     ' ==========================================================
@@ -136,6 +204,7 @@ Public Class FrmMain
     ' --------------------------------------------------------
     Private Sub RefreshCameraList()
         CmbCameraList.Items.Clear()
+        _cameraIndexMap.Clear()
         BtnConnect.Enabled = False
 
         ' 1. 接続されているZWOカメラの台数を取得
@@ -154,6 +223,7 @@ Public Class FrmMain
 
             If status = 0 Then ' 0 = 成功 (ASI_SUCCESS)
                 CmbCameraList.Items.Add(camInfo.Name)
+                _cameraIndexMap.Add(i)
             End If
         Next
 
@@ -200,14 +270,19 @@ Public Class FrmMain
                 ' ==========================================================
 
                 ' ★ 安全に映像イベントの紐付けを解除
-                RemoveHandler ZWOCam.FrameArrived, AddressOf ZWOCam_FrameArrived
+                UnhookCameraEvents()
 
-                ' 💡【追加】
-                RemoveHandler ZWOCam.DiskSpaceCritical, AddressOf ZWOCam_DiskSpaceCritical
+                ' 💡【修正】冷却カメラは冷却をOFFにしてから切断
+                TurnOffCoolerIfNeeded()
 
                 ' ZWOCamクラスに切断とメモリ解放をすべて任せる
                 ZWOCam.Disconnect()
                 CamID = -1
+
+                ' 💡【修正】配信用に自分で起動した RTSP サーバーも止める
+                StopRtspServerIfOwned()
+                Me.Text = _baseTitle
+                LblStatusFps.ForeColor = Color.FromKnownColor(KnownColor.ControlText)
 
                 ' UIを初期状態に戻す
                 BtnConnect.Text = "接続"
@@ -240,11 +315,12 @@ Public Class FrmMain
         ' --- B. 接続処理（まだ繋がっていない場合） ---
         Try
             ' 1. バリデーション：カメラが選択されているか
-            Dim camIndex As Integer = CmbCameraList.SelectedIndex
-            If camIndex = -1 Then
+            Dim listIndex As Integer = CmbCameraList.SelectedIndex
+            If listIndex < 0 OrElse listIndex >= _cameraIndexMap.Count Then
                 MessageBox.Show("カメラを選択してください。")
                 Return
             End If
+            Dim camIndex As Integer = _cameraIndexMap(listIndex)
 
             ' 接続する前に「Index」を使って情報を取得する
             Dim info As New ASI_SDK.ASI_CAMERA_INFO()
@@ -263,10 +339,7 @@ Public Class FrmMain
             End If
 
             ' ★ 接続成功した瞬間に、映像配信イベントを動的に結合する（Handlesの代わり）
-            AddHandler ZWOCam.FrameArrived, AddressOf ZWOCam_FrameArrived
-
-            ' 💡【追加】
-            AddHandler ZWOCam.DiskSpaceCritical, AddressOf ZWOCam_DiskSpaceCritical
+            HookCameraEvents()
 
             ' ★ 結合直後にカメラの撮影（キャプチャループ）をスタートさせる！
             ZWOCam.StartCamera(CamID)
@@ -305,7 +378,7 @@ Public Class FrmMain
             Me.TrkbWbB.Enabled = False
 
             ' トラックバーの露出を60msにセット
-            If 33 >= Me.TrkbExp.Minimum AndAlso 60 <= Me.TrkbExp.Maximum Then
+            If 60 >= Me.TrkbExp.Minimum AndAlso 60 <= Me.TrkbExp.Maximum Then
                 Me.TrkbExp.Value = 60
             End If
 
@@ -405,6 +478,7 @@ Public Class FrmMain
             TmrUIUpdate.Enabled = True
 
         Catch ex As Exception
+            UnhookCameraEvents()
             ZWOCam.Disconnect()
             CamID = -1
             MessageBox.Show("接続に失敗しました: " & ex.Message)
@@ -553,9 +627,9 @@ Public Class FrmMain
     Private Sub UpdateCameraFormat()
         If CamID = -1 Then Return
 
+        ' 💡【修正】接続中のカメラは ID で情報を取得する（コンボボックスの位置とSDKのインデックスがずれても安全）
         Dim info As New ASI_SDK.ASI_CAMERA_INFO()
-        Dim camIndex As Integer = CmbCameraList.SelectedIndex
-        If camIndex = -1 OrElse ASI_SDK.ASIGetCameraProperty(info, camIndex) <> 0 Then Return
+        If ASI_SDK.ASIGetCameraPropertyByID(CamID, info) <> 0 Then Return
 
         ' 1. 画面で現在選択されているBINの数値を取得
         Dim currentBin As Integer = 1
@@ -701,26 +775,39 @@ Public Class FrmMain
         Dim w As Integer = frame.Width
         Dim h As Integer = frame.Height
 
-        ' 💡【常時表示化】プレビューのON/OFFに関係なく、メイン画面のステータスバーを常に更新！
-        If Me.InvokeRequired Then
-            ' frame本体ではなく、ただの数値(wとh)を渡すので100%安全です
-            Me.BeginInvoke(New Action(Sub() UpdateStatusFields(w, h)))
-        Else
-            UpdateStatusFields(w, h)
+        ' 💡【修正】フォームが閉じかけている時は何もしない（BeginInvoke の例外防止）
+        If Me.IsDisposed OrElse Not Me.IsHandleCreated Then
+            frame.Dispose()
+            Return
         End If
 
+        ' 💡【常時表示化】プレビューのON/OFFに関係なく、メイン画面のステータスバーを常に更新！
+        Try
+            Me.BeginInvoke(New Action(Sub() UpdateStatusFields(w, h)))
+        Catch ex As Exception
+            ' 終了処理中などで UI に渡せない場合は無視
+        End Try
+
         ' 1. 【チェック時のみ実行】プレビューフォームへの描画
-        If ChkShowPreview.Checked AndAlso previewForm IsNot Nothing Then
-            If previewForm.PicPreview.InvokeRequired Then
-                previewForm.PicPreview.BeginInvoke(New Action(Sub() UpdatePreview(frame)))
-            Else
-                UpdatePreview(frame)
-            End If
-        Else
-            ' 💡 【重要2】プレビューを表示しない場合、ここで絶対にframeを破棄する！
-            ' （これがないと「プレビューOFF」の時にクローンされたメモリが無限に増殖します）
-            frame.Dispose()
+        ' 💡【修正】ローカル変数に取ってから判定（判定の直後に Nothing にされても安全）
+        Dim pf As FrmPreview = previewForm
+        Dim canPreview As Boolean = pf IsNot Nothing AndAlso Not pf.IsDisposed AndAlso pf.IsHandleCreated
+
+        ' 💡【修正】前のフレームの描画がまだ終わっていなければ、このフレームは捨てる
+        '   （UIが詰まった時に大きなフレームが無制限に溜まるのを防ぐ）
+        If canPreview AndAlso System.Threading.Interlocked.CompareExchange(_previewBusy, 1, 0) = 0 Then
+            Try
+                ' メイン画面経由で UI スレッドに渡す（プレビュー画面が先に閉じても、確実に実行されて busy が解除される）
+                Me.BeginInvoke(New Action(Sub() UpdatePreview(frame)))
+                Return ' frame の破棄は UpdatePreview に任せる
+            Catch ex As Exception
+                ' プレビューが直前に閉じられた等
+                System.Threading.Interlocked.Exchange(_previewBusy, 0)
+            End Try
         End If
+
+        ' 💡 【重要2】プレビューに渡さなかった frame はここで必ず破棄する
+        frame.Dispose()
     End Sub
 
     ' --------------------------------------------------------
@@ -744,8 +831,9 @@ Public Class FrmMain
     ' --------------------------------------------------------
     Private Sub UpdatePreview(ByVal frame As Mat)
         Try
-            ' 💡 計算処理を上の UpdateStatusFields へ引っ越したため、
-            '    ここは純粋な「描画とお片付け（Dispose）」だけに特化させ、最軽量化しました！
+            ' 💡【修正】プレビューが閉じられた後に届いた場合は描画しない
+            If previewForm Is Nothing OrElse previewForm.IsDisposed Then Return
+
             Dim oldImage = previewForm.PicPreview.Image
 
             previewForm.PicPreview.Image = BasFunction.MatToBitmap(frame)
@@ -760,6 +848,8 @@ Public Class FrmMain
             If frame IsNot Nothing AndAlso Not frame.IsDisposed Then
                 frame.Dispose()
             End If
+            ' 💡【修正】次のフレームを受け付ける
+            System.Threading.Interlocked.Exchange(_previewBusy, 0)
         End Try
 
     End Sub
@@ -890,6 +980,9 @@ Public Class FrmMain
             Return
         End If
 
+        ' 設定を操作し直したら、HWエンコーダを再挑戦するのでタイトル表示も戻す
+        Me.Text = _baseTitle
+
         Dim isStream As Boolean = ChkEnableStream.Checked
         Dim isRecord As Boolean = ChkRecord.Checked
         Dim url As String = TxtRtspUrl.Text.Trim()
@@ -977,9 +1070,15 @@ Public Class FrmMain
         ' 7. RTSPサーバー(mediamtx.exe)の自動起動・終了管理
         If isStream Then
             Try
+                Dim alreadyRunning As Boolean =
+                    BasFunction._rtspServerProcess IsNot Nothing AndAlso Not BasFunction._rtspServerProcess.HasExited
                 Dim existingServers = System.Diagnostics.Process.GetProcessesByName("mediamtx")
-                If existingServers.Length > 0 Then
-                    BasFunction._rtspServerProcess = existingServers(0)
+                If alreadyRunning Then
+                    ' 自分で起動済みのサーバーをそのまま使う
+                ElseIf existingServers.Length > 0 Then
+                    ' 💡【修正】他で起動済みの mediamtx は「借りる」だけで、終了はさせない
+                    BasFunction._rtspServerProcess = Nothing
+                    BasFunction._rtspServerOwned = False
                 Else
                     Dim serverPath As String = System.IO.Path.Combine(Application.StartupPath, "mediamtx.exe")
                     If System.IO.File.Exists(serverPath) Then
@@ -990,6 +1089,7 @@ Public Class FrmMain
                         startInfo.WindowStyle = System.Diagnostics.ProcessWindowStyle.Hidden
                         startInfo.UseShellExecute = False
                         BasFunction._rtspServerProcess = System.Diagnostics.Process.Start(startInfo)
+                        BasFunction._rtspServerOwned = (BasFunction._rtspServerProcess IsNot Nothing)
 
                         System.Threading.Thread.Sleep(500)
                     End If
@@ -997,15 +1097,8 @@ Public Class FrmMain
             Catch ex As Exception
             End Try
         Else
-            Try
-                If BasFunction._rtspServerProcess IsNot Nothing AndAlso Not BasFunction._rtspServerProcess.HasExited Then
-                    BasFunction._rtspServerProcess.Kill()
-                    BasFunction._rtspServerProcess.Dispose()
-                End If
-            Catch ex As Exception
-            Finally
-                BasFunction._rtspServerProcess = Nothing
-            End Try
+            ' 💡【修正】自分で起動したサーバーだけを止める
+            StopRtspServerIfOwned()
         End If
 
         ' 8. カメラクラスへ設定を流し込む
@@ -1019,8 +1112,12 @@ Public Class FrmMain
     ' ==========================================================
     Private Sub ZWOCam_DiskSpaceCritical()
         ' 別スレッドから呼ばれるため、UIスレッドへ安全に引き継ぐ
+        If Me.IsDisposed OrElse Not Me.IsHandleCreated Then Return
         If Me.InvokeRequired Then
-            Me.BeginInvoke(New Action(AddressOf ZWOCam_DiskSpaceCritical))
+            Try
+                Me.BeginInvoke(New Action(AddressOf ZWOCam_DiskSpaceCritical))
+            Catch ex As Exception
+            End Try
             Return
         End If
 
@@ -1040,6 +1137,44 @@ Public Class FrmMain
     End Sub
 
     ' ==========================================================
+    ' 💡【修正版で追加】カメラから映像が届かなくなった／復帰した時の表示
+    ' ==========================================================
+    Private Sub ZWOCam_CaptureStalled(isStalled As Boolean)
+        If Me.IsDisposed OrElse Not Me.IsHandleCreated Then Return
+        If Me.InvokeRequired Then
+            Try
+                Me.BeginInvoke(New Action(Sub() ZWOCam_CaptureStalled(isStalled)))
+            Catch ex As Exception
+            End Try
+            Return
+        End If
+
+        If isStalled Then
+            LblStatusFps.Text = "FPS: -- (映像停止・再接続中)"
+            LblStatusFps.ForeColor = Color.Red
+        Else
+            LblStatusFps.ForeColor = Color.FromKnownColor(KnownColor.ControlText)
+        End If
+    End Sub
+
+    ' ==========================================================
+    ' 💡【修正版で追加】HWエンコーダが使えずソフトウェアに切り替わった時の表示
+    ' ==========================================================
+    Private Sub ZWOCam_EncoderFallback(reason As String)
+        If Me.IsDisposed OrElse Not Me.IsHandleCreated Then Return
+        If Me.InvokeRequired Then
+            Try
+                Me.BeginInvoke(New Action(Sub() ZWOCam_EncoderFallback(reason)))
+            Catch ex As Exception
+            End Try
+            Return
+        End If
+
+        ' 無人運用を想定し、ダイアログは出さずタイトルに表示する
+        Me.Text = $"{_baseTitle} - HWエンコーダ使用不可のためソフトウェアで動作中"
+    End Sub
+
+    ' ==========================================================
     ' ★ 詳細設定画面を開く処理
     ' ==========================================================
     Private Sub BtnAdvancedSettings_Click(sender As Object, e As EventArgs) Handles BtnAdvancedSettings.Click
@@ -1050,4 +1185,4 @@ Public Class FrmMain
             End If
         End Using
     End Sub
-End Class
+End Class

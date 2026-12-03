@@ -30,6 +30,8 @@ Module BasFunction
 
     ' ★この1行を BasFunction.vb のPublic変数が並んでいる場所に追記してください
     Public _rtspServerProcess As System.Diagnostics.Process = Nothing
+    ' 💡【追加】このアプリ自身が起動した mediamtx かどうか（他用途の mediamtx を誤って終了させないため）
+    Public _rtspServerOwned As Boolean = False
 
     ''' <summary>
     ''' OpenCVのMat形式（映像フレーム）をWindows FormsのPictureBoxで
@@ -278,13 +280,42 @@ Module BasFunction
     End Function
 
     ''' <summary>
+    ''' ソフトウェアエンコード（libx264）の引数
+    ''' </summary>
+    Public Function GetSoftwareEncoderArgs(fpsStr As String, gopSize As Integer) As String
+        Return $"-c:v libx264 -preset veryfast -tune zerolatency -crf 20 -b:v 8M -maxrate 8M -bufsize 4M -r {fpsStr} -g {gopSize} "
+    End Function
+
+    ''' <summary>
+    ''' 生成済みのエンコード引数がハードウェアエンコーダを使うものかどうか
+    ''' </summary>
+    Public Function IsHardwareEncoderArgs(args As String) As Boolean
+        Return Not String.IsNullOrEmpty(args) AndAlso Not args.Contains("libx264")
+    End Function
+
+    ' 💡【追加】H.264 ハードウェアエンコーダ（NVENC/QSV/AMF）の多くは幅・高さ 4096px が上限
+    Public Const HW_ENCODER_MAX_SIZE As Integer = 4096
+
+    ''' <summary>
+    ''' 解像度とフォールバック状態を考慮して、実際に使うエンコード引数を返します。
+    ''' ・forceSoftware = True（実行時にHWエンコーダが失敗した）の場合はソフトウェア
+    ''' ・解像度がHWエンコーダの上限を超える場合もソフトウェア
+    ''' </summary>
+    Public Function GetEncoderArgsFor(fpsStr As String, gopSize As Integer, width As Integer, height As Integer, forceSoftware As Boolean) As String
+        If forceSoftware OrElse width > HW_ENCODER_MAX_SIZE OrElse height > HW_ENCODER_MAX_SIZE Then
+            Return GetSoftwareEncoderArgs(fpsStr, gopSize)
+        End If
+        Return GetOptimalEncoderArgs(fpsStr, gopSize)
+    End Function
+
+    ''' <summary>
     ''' PCの搭載GPUを判定し、最も安全なエンコード引数を生成します（キャッシュ利用で爆速化）
     ''' </summary>
     Public Function GetOptimalEncoderArgs(fpsStr As String, gopSize As Integer) As String
         If Not _isGpuChecked Then CheckGpuCapabilities()
 
         Dim pref As Integer = My.Settings.EncoderPreference
-        Dim softwareArgs As String = $"-c:v libx264 -preset veryfast -tune zerolatency -crf 20 -b:v 8M -maxrate 8M -bufsize 4M -r {fpsStr} -g {gopSize} "
+        Dim softwareArgs As String = GetSoftwareEncoderArgs(fpsStr, gopSize)
 
         Select Case pref
             Case 1 ' QSV
@@ -303,4 +334,4 @@ Module BasFunction
         End Select
     End Function
 
-End Module
+End Module
