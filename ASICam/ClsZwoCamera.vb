@@ -37,8 +37,8 @@ Public Class ClsZwoCamera
     ' ==========================================================
     ' FFmpeg に「入力終了」を伝えてから、自然終了（MP4の書き終わり）を待つ最大時間
     Private Const FFMPEG_STOP_TIMEOUT_MS As Integer = 8000
-    ' 出力ループ全体の停止を待つ最大時間（配信＋録画の2プロセス分＋余裕）
-    Private Const OUTPUT_STOP_TIMEOUT_MS As Integer = 20000
+    ' 出力ループ全体の停止を待つ最大時間（エンコード＋録画・配信の終了待ち＋余裕）
+    Private Const OUTPUT_STOP_TIMEOUT_MS As Integer = 35000
     ' FFmpeg が落ちた後、再起動するまでの待ち時間（毎フレーム再起動の暴走を防ぐ）
     Private Const FFMPEG_RESTART_BACKOFF_SEC As Integer = 5
     ' 古いファイルの削除間隔 / 空き容量チェック間隔
@@ -55,8 +55,11 @@ Public Class ClsZwoCamera
     Private Const CAPTURE_RECOVERY_INTERVAL_SEC As Integer = 30
     ' 停止を検知してから、最初の復帰を試みるまでの時間（画面側がカメラへの問い合わせを止める猶予）
     Private Const CAPTURE_FIRST_RECOVERY_SEC As Integer = 5
-    ' FFmpeg がこの時間動き続けたら「正常に動作中」とみなす
-    Private Const FFMPEG_HEALTHY_SEC As Integer = 5
+    ' 出力のフレームレート。カメラの実際のFPSが変動しても固定にする（キーフレームは1秒ごと）
+    Private Const OUTPUT_FPS As Integer = 30
+    Private Const FFMPEG_COMMON_ARGS As String = "-hide_banner -nostats -loglevel error -y"
+    ' 録画は、NAS等の一時的な遅れを待てるように長めにする
+    Private Const RECORD_WRITE_TIMEOUT_MS As Integer = 30000
     ' FFmpeg が映像をこの時間受け取らなければ「固まった」とみなして止める（配信先が無い時などに起きる）
     Private Const FFMPEG_WRITE_TIMEOUT_MS As Integer = 10000
     ' 録画ファイル名の接頭辞（自動削除はこの名前のファイルだけを対象にする）
@@ -101,6 +104,7 @@ Public Class ClsZwoCamera
 
     ' 💡【修正版で追加】HWエンコーダが実行時に失敗した場合、ソフトウェアに切り替えるフラグ
     Private _forceSoftwareEncoder As Boolean = False
+    Private _encoderPref As Integer = -1
 
     ' 💡【修正版で追加】お掃除・容量チェックが重複して走らないようにするフラグ（0=空き, 1=実行中）
     Private _housekeepingBusy As Integer = 0
@@ -156,6 +160,13 @@ Public Class ClsZwoCamera
         Set(value As Integer)
             _currentFlipMode = value
         End Set
+    End Property
+
+    ''' <summary>HWエンコーダが使えず、ソフトウェアで動作しているか</summary>
+    Public ReadOnly Property IsEncoderFallback As Boolean
+        Get
+            Return _forceSoftwareEncoder
+        End Get
     End Property
 
     Public ReadOnly Property CurrentFps As Double
@@ -293,8 +304,9 @@ Public Class ClsZwoCamera
         _isStreamEnabled = isStream
         _isRecordEnabled = isRecord
 
-        ' 設定が操作されたら、HWエンコーダをもう一度試せるようにする
-        _forceSoftwareEncoder = False
+        ' 出力を始める時と、エンコーダ設定が変わった時は、HWエンコーダをもう一度試す
+        If Not _isOutputRunning OrElse _encoderPref <> My.Settings.EncoderPreference Then _forceSoftwareEncoder = False
+        _encoderPref = My.Settings.EncoderPreference
 
         ' 画面の表示が「開始中」に戻るので、現在の状態をもう一度通知させる
         _statusResendRequested = True
@@ -598,184 +610,34 @@ Public Class ClsZwoCamera
     End Sub
 
     ' ==========================================================
-    ' 💡【修正版で追加】FFmpeg プロセスを1本管理する小さな部品
-    '   ・stderr を読み取り、エラー内容を保持する（エンコーダ失敗の判定に使う）
-    '   ・停止時は「入力を閉じて自然終了を待つ」→ 時間切れの時だけ Kill
-    ' ==========================================================
-    Private Class FfmpegRunner
-        Private _proc As System.Diagnostics.Process
-        Private ReadOnly _errLock As New Object()
-        Private ReadOnly _errLines As New List(Of String)()
-
-        Public ReadOnly Property Name As String
-        Public ReadOnly Property IsHardware As Boolean
-        Public ReadOnly Property StartedAt As DateTime = DateTime.Now
-
-        Private Sub New(name As String, proc As System.Diagnostics.Process, isHardware As Boolean)
-            Me.Name = name
-            _proc = proc
-            Me.IsHardware = isHardware
-        End Sub
-
-        Public Shared Function Start(name As String, exePath As String, args As String, isHardware As Boolean, workingDir As String, ByRef startError As String) As FfmpegRunner
-            Dim startInfo As New System.Diagnostics.ProcessStartInfo()
-            startInfo.FileName = exePath
-            startInfo.Arguments = args
-            startInfo.WorkingDirectory = workingDir
-            startInfo.UseShellExecute = False
-            startInfo.RedirectStandardInput = True
-            startInfo.RedirectStandardError = True
-            startInfo.CreateNoWindow = True
-
-            Dim p As New System.Diagnostics.Process()
-            p.StartInfo = startInfo
-            Dim runner As New FfmpegRunner(name, p, isHardware)
-            AddHandler p.ErrorDataReceived, AddressOf runner.OnErrorData
-
-            Try
-                p.Start()
-                p.BeginErrorReadLine()
-                Return runner
-            Catch ex As Exception
-                startError = "FFmpegを起動できません: " & ex.Message
-                Try : p.Dispose() : Catch : End Try
-                Return Nothing
-            End Try
-        End Function
-
-        Private Sub OnErrorData(sender As Object, e As System.Diagnostics.DataReceivedEventArgs)
-            If String.IsNullOrWhiteSpace(e.Data) Then Return
-            SyncLock _errLock
-                _errLines.Add(e.Data)
-                If _errLines.Count > 20 Then _errLines.RemoveAt(0)
-            End SyncLock
-            System.Diagnostics.Debug.WriteLine($"[ffmpeg {Name}] {e.Data}")
-        End Sub
-
-        Public ReadOnly Property LastError As String
-            Get
-                SyncLock _errLock
-                    Return String.Join(" / ", _errLines)
-                End SyncLock
-            End Get
-        End Property
-
-        Public ReadOnly Property IsAlive As Boolean
-            Get
-                Try
-                    Return _proc IsNot Nothing AndAlso Not _proc.HasExited
-                Catch ex As Exception
-                    Return False
-                End Try
-            End Get
-        End Property
-
-        ''' <summary>終了済みプロセスのエラー出力を最後まで読み切る</summary>
-        Public Sub DrainErrors()
-            Try
-                If _proc IsNot Nothing AndAlso _proc.HasExited Then _proc.WaitForExit()
-            Catch ex As Exception
-            End Try
-        End Sub
-
-        ''' <summary>エラー出力から「エンコーダが開けなかった」と判断できるか</summary>
-        Public Function LooksLikeEncoderFailure() As Boolean
-            Dim msg As String = LastError.ToLowerInvariant()
-            ' ※ エンコーダ名（h264_amf 等）では判定しない。
-            '   配信先が切れただけのエラーにも「[vost#0:0/h264_amf] Error submitting a packet to the muxer」のように名前が含まれるため
-            Return msg.Contains("error while opening encoder") OrElse
-                   msg.Contains("unknown encoder") OrElse
-                   msg.Contains("frame to the encoder") OrElse
-                   msg.Contains("error encoding a frame")
-        End Function
-
-        Public Function Write(buffer As Byte(), size As Integer) As Boolean
-            Try
-                If Not IsAlive Then Return False
-                If _proc.StandardInput.BaseStream.WriteAsync(buffer, 0, size).Wait(FFMPEG_WRITE_TIMEOUT_MS) Then Return True
-
-                SyncLock _errLock
-                    _errLines.Add("FFmpegが応答しないため停止しました（配信先に接続できない可能性があります）")
-                End SyncLock
-                _proc.Kill()
-                _proc.WaitForExit(2000)
-                Return False
-            Catch ex As Exception
-                System.Diagnostics.Debug.WriteLine($"FFmpeg Pipe Write Error ({Name}): {ex.Message}")
-                Return False
-            End Try
-        End Function
-
-        ''' <summary>
-        ''' 入力パイプを閉じて FFmpeg に自然終了させる（MP4 の末尾情報がきちんと書き込まれる）。
-        ''' timeoutMs 以内に終わらなかった場合だけ強制終了する。
-        ''' </summary>
-        Public Sub StopGracefully(timeoutMs As Integer)
-            If _proc Is Nothing Then Return
-            Try
-                If Not _proc.HasExited Then
-                    Try : _proc.StandardInput.Close() : Catch : End Try
-                    If Not _proc.WaitForExit(timeoutMs) Then
-                        System.Diagnostics.Debug.WriteLine($"FFmpeg ({Name}) が時間内に終了しないため強制終了します")
-                        _proc.Kill()
-                        _proc.WaitForExit(2000)
-                    End If
-                End If
-            Catch ex As Exception
-            Finally
-                Try : _proc.Dispose() : Catch : End Try
-                _proc = Nothing
-            End Try
-        End Sub
-    End Class
-
-    ' ==========================================================
-    ' ★ 2プロセス並行ランナー方式：FFmpeg出力ループ
+    ' 出力ループ：映像を1回だけ圧縮し、録画と配信へ配る（部品は OutputPipeline.vb）
     ' ==========================================================
     Private Sub StreamLoopWorker()
-        Dim streamRunner As FfmpegRunner = Nothing
-        Dim recordRunner As FfmpegRunner = Nothing
-
-        ' 💡【修正】FFmpeg が落ちた時の再起動予定時刻（バックオフ）
-        Dim nextStreamStart As DateTime = DateTime.MinValue
-        Dim nextRecordStart As DateTime = DateTime.MinValue
+        Dim encoder As FfmpegRunner = Nothing
+        Dim broadcaster As H264Broadcaster = Nothing
+        Dim pump As Task = Nothing
+        Dim nextEncoderStart As DateTime = DateTime.MinValue
 
         Dim lastW As Integer = 0
         Dim lastH As Integer = 0
-
-        ' 前回の配信・録画状態を記憶
-        Dim lastStreamState As Boolean = False
-        Dim lastRecordState As Boolean = False
-        Dim lastUrl As String = ""
-        Dim lastSavePath As String = ""
-        Dim lastSplit As Integer = 0
         Dim lastEncoderPref As Integer = -1
-
         Dim videoBuffer() As Byte = Nothing
-
-        ' 画面へ最後に通知した状態
-        Dim streamState As OutputState = OutputState.Starting
-        Dim recordState As OutputState = OutputState.Starting
-        Dim startError As String = ""
 
         Dim lastCleanupTime As DateTime = DateTime.MinValue ' 初回はすぐに実行
         Dim lastDiskCheckTime As DateTime = DateTime.MinValue
 
-        Dim exePath As String = System.IO.Path.Combine(Application.StartupPath, "ffmpeg.exe")
+        ' 画面へ最後に通知した状態
+        Dim streamState As OutputState = OutputState.Starting
+        Dim recordState As OutputState = OutputState.Starting
+        Dim reportStream As Action(Of OutputState, String) = Sub(st, detail) ReportOutput(OutputKind.Stream, st, detail, streamState)
+        Dim reportRecord As Action(Of OutputState, String) = Sub(st, detail) ReportOutput(OutputKind.Record, st, detail, recordState)
 
-        ' 💡【修正】実際のFPS変動に惑わされないよう、配信のベースFPSを30固定にする
-        Dim fpsStr As String = "30.0"
-        Dim gopSize As Integer = 30
-
-        ' 💡【修正版で追加】FFmpeg のログはエラーだけを出す（stderr を読み取ってエラー判定に使う）
-        Dim inputArgsHead As String = "-hide_banner -nostats -loglevel error -y -use_wallclock_as_timestamps 1 -f rawvideo -vcodec rawvideo -pix_fmt bgr24 "
+        Dim streamBranch As New OutputBranch(AddressOf CreateStreamSession, reportStream)
+        Dim recordBranch As New OutputBranch(AddressOf CreateRecordSession, reportRecord)
 
         While _isOutputRunning
             Try
-                ' ==========================================================
-                ' 💡 自動お掃除（1時間ごと）と 空き容量チェック（5分ごと）
-                '    どちらも別スレッドで実行し、映像パイプラインを止めない
-                ' ==========================================================
+                ' 自動お掃除（1時間ごと）と空き容量チェック（5分ごと）。別スレッドで実行し、映像を止めない
                 If _isRecordEnabled Then
                     Dim doCleanup As Boolean = (DateTime.Now - lastCleanupTime).TotalMinutes >= CLEANUP_INTERVAL_MIN
                     Dim doDiskCheck As Boolean = (DateTime.Now - lastDiskCheckTime).TotalMinutes >= DISK_CHECK_INTERVAL_MIN
@@ -789,9 +651,17 @@ Public Class ClsZwoCamera
                     End If
                 End If
 
-                ' ==========================================================
-                ' 💡 キューからのフレーム取り出し
-                ' ==========================================================
+                If _statusResendRequested Then
+                    _statusResendRequested = False
+                    streamState = OutputState.Starting
+                    recordState = OutputState.Starting
+                End If
+
+                ' 録画・配信を、現在の設定に合わせて起動・停止・再試行する
+                Dim source As H264Broadcaster = If(encoder IsNot Nothing, broadcaster, Nothing)
+                streamBranch.Poll(If(_isStreamEnabled, source, Nothing), _streamUrl)
+                recordBranch.Poll(If(_isRecordEnabled, source, Nothing), $"{_recordSavePath}|{_splitMinutes}")
+
                 Dim frame As Mat = Nothing
                 If Not _streamQueue.TryDequeue(frame) Then
                     Thread.Sleep(10)
@@ -799,181 +669,116 @@ Public Class ClsZwoCamera
                 End If
 
                 Using frame
-                    ' 今回のループで使う設定値をまとめて読み出す
-                    Dim curStream As Boolean = _isStreamEnabled
-                    Dim curRecord As Boolean = _isRecordEnabled
-                    Dim curUrl As String = _streamUrl
-                    Dim curSavePath As String = _recordSavePath
-                    Dim curSplit As Integer = _splitMinutes
-                    Dim curEncoderPref As Integer = My.Settings.EncoderPreference
-
-                    If _statusResendRequested Then
-                        _statusResendRequested = False
-                        streamState = OutputState.Starting
-                        recordState = OutputState.Starting
+                    ' エンコーダが落ちていれば、理由を通知して少し後に起動し直す
+                    If encoder IsNot Nothing AndAlso Not encoder.IsAlive Then
+                        Dim err As String = encoder.LastError
+                        CheckEncoderFallback(encoder, err)
+                        If _isStreamEnabled Then reportStream(OutputState.Failed, err)
+                        If _isRecordEnabled Then reportRecord(OutputState.Failed, err)
+                        StopEncoder(encoder, pump)
+                        nextEncoderStart = DateTime.Now.AddSeconds(FFMPEG_RESTART_BACKOFF_SEC)
                     End If
 
-                    Dim restartRequested As Boolean = _outputRestartRequested
-                    _outputRestartRequested = False
-
-                    ' 1. 解像度・ON/OFF・URL・保存先・分割時間・エンコーダ設定のいずれかが変わったか？
-                    Dim baseChanged As Boolean = restartRequested OrElse
-                        lastW <> frame.Width OrElse lastH <> frame.Height OrElse
-                        lastStreamState <> curStream OrElse lastRecordState <> curRecord OrElse
-                        (curStream AndAlso lastUrl <> curUrl) OrElse
-                        (curRecord AndAlso (lastSavePath <> curSavePath OrElse lastSplit <> curSplit)) OrElse
-                        lastEncoderPref <> curEncoderPref
-
-                    If baseChanged Then
-                        ' 💡【修正】Kill ではなく、入力を閉じて自然終了を待つ（録画中ファイルが壊れない）
-                        If streamRunner IsNot Nothing Then streamRunner.StopGracefully(FFMPEG_STOP_TIMEOUT_MS) : streamRunner = Nothing
-                        If recordRunner IsNot Nothing Then recordRunner.StopGracefully(FFMPEG_STOP_TIMEOUT_MS) : recordRunner = Nothing
-
-                        ' 停止を待っている間に溜まった古いフレームは捨てる
-                        If lastW > 0 Then DrainQueue()
-
-                        ' 共用バッファの確保
-                        ReDim videoBuffer(frame.Width * frame.Height * 3 - 1)
-
-                        ' 状態の同期
+                    ' 解像度・エンコーダ設定の変更時と、カメラの復帰時は、エンコーダから起動し直す
+                    Dim encoderPref As Integer = My.Settings.EncoderPreference
+                    If lastW <> frame.Width OrElse lastH <> frame.Height OrElse lastEncoderPref <> encoderPref OrElse _outputRestartRequested Then
+                        _outputRestartRequested = False
+                        If encoder IsNot Nothing Then
+                            StopEncoder(encoder, pump)
+                            DrainQueue() ' 停止を待っている間に溜まった古いフレームは捨てる
+                        End If
                         lastW = frame.Width
                         lastH = frame.Height
-                        lastStreamState = curStream
-                        lastRecordState = curRecord
-                        lastUrl = curUrl
-                        lastSavePath = curSavePath
-                        lastSplit = curSplit
-                        lastEncoderPref = curEncoderPref
-                        nextStreamStart = DateTime.MinValue
-                        nextRecordStart = DateTime.MinValue
+                        lastEncoderPref = encoderPref
+                        ReDim videoBuffer(lastW * lastH * 3 - 1)
+                        nextEncoderStart = DateTime.MinValue
                     End If
 
-                    ' ==========================================================
-                    ' 2. RTSP配信プロセスの監視・起動
-                    ' ==========================================================
-                    If curStream Then
-                        If streamRunner IsNot Nothing AndAlso Not streamRunner.IsAlive Then
-                            HandleRunnerDied(streamRunner)
-                            ReportOutput(OutputKind.Stream, OutputState.Failed, streamRunner.LastError, streamState)
-                            streamRunner.StopGracefully(0)
-                            streamRunner = Nothing
-                            nextStreamStart = DateTime.Now.AddSeconds(FFMPEG_RESTART_BACKOFF_SEC)
-                        End If
-
-                        If streamRunner Is Nothing AndAlso DateTime.Now >= nextStreamStart Then
-                            ' RTSPサーバーが落ちていれば起動し直してから配信する
-                            BasFunction.EnsureRtspServer()
-
-                            Dim encArgs As String = BasFunction.GetEncoderArgsFor(fpsStr, gopSize, lastW, lastH, _forceSoftwareEncoder)
-                            Dim streamArgs As String = inputArgsHead & $"-s {lastW}x{lastH} -i - " &
-                                encArgs &
-                                $"-rtsp_transport tcp -f rtsp {BasFunction.ToPublishUrl(curUrl)}"
-
-                            streamRunner = FfmpegRunner.Start("配信", exePath, streamArgs, BasFunction.IsHardwareEncoderArgs(encArgs), Application.StartupPath, startError)
-                            If streamRunner Is Nothing Then
-                                nextStreamStart = DateTime.Now.AddSeconds(FFMPEG_RESTART_BACKOFF_SEC)
-                                ReportOutput(OutputKind.Stream, OutputState.Failed, startError, streamState)
-                            End If
-                        End If
-
-                        If streamRunner IsNot Nothing AndAlso (DateTime.Now - streamRunner.StartedAt).TotalSeconds >= FFMPEG_HEALTHY_SEC Then
-                            ReportOutput(OutputKind.Stream, OutputState.Running, "", streamState)
-                        End If
+                    If encoder Is Nothing AndAlso DateTime.Now >= nextEncoderStart Then
+                        nextEncoderStart = DateTime.Now.AddSeconds(FFMPEG_RESTART_BACKOFF_SEC)
+                        Dim encArgs As String = BasFunction.GetEncoderArgsFor(OUTPUT_FPS & ".0", OUTPUT_FPS, lastW, lastH, _forceSoftwareEncoder)
+                        Dim args As String = $"{FFMPEG_COMMON_ARGS} -use_wallclock_as_timestamps 1 -f rawvideo -pix_fmt bgr24 -s {lastW}x{lastH} -i - {encArgs}-f h264 -"
+                        Try
+                            encoder = FfmpegRunner.Start("エンコード", args, Application.StartupPath, BasFunction.IsHardwareEncoderArgs(encArgs), readOutput:=True)
+                            Dim newBroadcaster As New H264Broadcaster()
+                            Dim output As System.IO.Stream = encoder.Output
+                            broadcaster = newBroadcaster
+                            pump = Task.Factory.StartNew(Sub() newBroadcaster.Pump(output), TaskCreationOptions.LongRunning)
+                        Catch ex As Exception
+                            Dim detail As String = "FFmpegを起動できません: " & ex.Message
+                            If _isStreamEnabled Then reportStream(OutputState.Failed, detail)
+                            If _isRecordEnabled Then reportRecord(OutputState.Failed, detail)
+                        End Try
                     End If
 
-                    ' ==========================================================
-                    ' 3. ローカル録画プロセスの監視・起動（時計連動）
-                    ' ==========================================================
-                    If curRecord Then
-                        If recordRunner IsNot Nothing AndAlso Not recordRunner.IsAlive Then
-                            HandleRunnerDied(recordRunner)
-                            ReportOutput(OutputKind.Record, OutputState.Failed, recordRunner.LastError, recordState)
-                            recordRunner.StopGracefully(0)
-                            recordRunner = Nothing
-                            nextRecordStart = DateTime.Now.AddSeconds(FFMPEG_RESTART_BACKOFF_SEC)
-                        End If
-
-                        If recordRunner Is Nothing AndAlso DateTime.Now >= nextRecordStart Then
-
-                            Dim splitSeconds As Integer = curSplit * 60
-
-                            ' 💡【修正】断片化MP4: 停電や強制終了でも、途中までの録画が再生できる
-                            Dim mp4Opts As String = ""
-                            If USE_FRAGMENTED_MP4 Then
-                                mp4Opts = "-segment_format_options movflags=+frag_keyframe+empty_moov+default_base_moof "
-                            End If
-
-                            Dim encArgs As String = BasFunction.GetEncoderArgsFor(fpsStr, gopSize, lastW, lastH, _forceSoftwareEncoder)
-                            ' 保存先は引数に書かず、作業フォルダとして渡す。
-                            ' （-strftime は出力名全体を日時書式として扱うため、パスに % や一部の日本語が含まれると失敗する）
-                            Dim recordArgs As String = inputArgsHead & $"-s {lastW}x{lastH} -i - " &
-                                encArgs &
-                                $"-f segment -segment_format mp4 {mp4Opts}-segment_time {splitSeconds} -segment_atclocktime 1 -reset_timestamps 1 -strftime 1 ""{RECORD_FILE_PREFIX}%Y%m%d_%H%M00.mp4"""
-
-                            Try
-                                System.IO.Directory.CreateDirectory(curSavePath)
-                                KeepExistingRecording(curSavePath)
-                                recordRunner = FfmpegRunner.Start("録画", exePath, recordArgs, BasFunction.IsHardwareEncoderArgs(encArgs), curSavePath, startError)
-                            Catch ex As Exception
-                                startError = "保存先を使用できません: " & ex.Message
-                            End Try
-                            If recordRunner Is Nothing Then
-                                nextRecordStart = DateTime.Now.AddSeconds(FFMPEG_RESTART_BACKOFF_SEC)
-                                ReportOutput(OutputKind.Record, OutputState.Failed, startError, recordState)
-                            End If
-                        End If
-
-                        If recordRunner IsNot Nothing AndAlso (DateTime.Now - recordRunner.StartedAt).TotalSeconds >= FFMPEG_HEALTHY_SEC Then
-                            ReportOutput(OutputKind.Record, OutputState.Running, "", recordState)
-                        End If
-                    End If
-
-                    ' ==========================================================
-                    ' 4. 生画像データをそれぞれに送信
-                    ' ==========================================================
-                    If streamRunner IsNot Nothing OrElse recordRunner IsNot Nothing Then
-                        Dim size As Integer = frame.Width * frame.Height * 3
-                        Marshal.Copy(frame.Data, videoBuffer, 0, size)
-
-                        If streamRunner IsNot Nothing Then streamRunner.Write(videoBuffer, size)
-                        If recordRunner IsNot Nothing Then recordRunner.Write(videoBuffer, size)
+                    If encoder IsNot Nothing Then
+                        Marshal.Copy(frame.Data, videoBuffer, 0, videoBuffer.Length)
+                        encoder.Write(videoBuffer, videoBuffer.Length, FFMPEG_WRITE_TIMEOUT_MS)
                     End If
                 End Using
 
             Catch ex As Exception
-                System.Diagnostics.Debug.WriteLine("StreamLoopWorker 例外: " & ex.Message)
-                Thread.Sleep(100)
+                BasFunction.WriteLog("出力処理でエラーが発生しました: " & ex.Message)
+                Thread.Sleep(1000)
             End Try
         End While
 
-        ' ==========================================================
-        ' ループ終了時のお片付け処理（自然終了を待つ）
-        ' ==========================================================
-        If streamRunner IsNot Nothing Then streamRunner.StopGracefully(FFMPEG_STOP_TIMEOUT_MS)
-        If recordRunner IsNot Nothing Then recordRunner.StopGracefully(FFMPEG_STOP_TIMEOUT_MS)
-
-        videoBuffer = Nothing
+        ' エンコーダを先に閉じ、残りの映像を配り終えてから、録画と配信を閉じる
+        If encoder IsNot Nothing Then StopEncoder(encoder, pump)
+        Task.WaitAll(Task.Run(AddressOf streamBranch.Shutdown), Task.Run(AddressOf recordBranch.Shutdown))
     End Sub
 
-    ''' <summary>
-    ''' FFmpeg が予期せず終了した時の処理。
-    ''' HWエンコーダの失敗と判断できる場合は、以降ソフトウェアエンコードに切り替える。
-    ''' </summary>
-    Private Sub HandleRunnerDied(runner As FfmpegRunner)
-        runner.DrainErrors()
-        Dim err As String = runner.LastError
-        System.Diagnostics.Debug.WriteLine($"FFmpeg ({runner.Name}) が終了しました: {err}")
-
-        If runner.IsHardware AndAlso Not _forceSoftwareEncoder AndAlso runner.LooksLikeEncoderFailure() Then
-            _forceSoftwareEncoder = True
-            BasFunction.WriteLog($"HWエンコーダを使用できないため、ソフトウェアに切り替えます: {err}")
-            Try
-                RaiseEvent EncoderFallback(err)
-            Catch ex As Exception
-            End Try
-        End If
+    Private Shared Sub StopEncoder(ByRef encoder As FfmpegRunner, ByRef pump As Task)
+        encoder.StopGracefully(FFMPEG_STOP_TIMEOUT_MS)
+        If pump IsNot Nothing Then pump.Wait(2000)
+        encoder.Release()
+        encoder = Nothing
+        pump = Nothing
     End Sub
 
+    ' 圧縮済みの映像を受け取る引数。生の H.264 には時刻が無いので、フレーム番号から付ける
+    Private Shared Function CopyInputArgs() As String
+        Return $"{FFMPEG_COMMON_ARGS} -probesize 500000 -analyzeduration 1000000 -framerate {OUTPUT_FPS} -f h264 -i - -c copy -bsf:v setts=ts=N/{OUTPUT_FPS}/TB "
+    End Function
+
+    Private Function CreateStreamSession(source As H264Broadcaster) As OutputSession
+        ' RTSPサーバーが落ちていれば起動し直してから配信する
+        BasFunction.EnsureRtspServer()
+        Dim url As String = BasFunction.ToPublishUrl(_streamUrl)
+        BasFunction.CheckRtspReachable(url)
+        Dim args As String = CopyInputArgs() & $"-rtsp_transport tcp -f rtsp {url}"
+        Return New OutputSession(FfmpegRunner.Start("配信", args, Application.StartupPath), source, FFMPEG_WRITE_TIMEOUT_MS)
+    End Function
+
+    Private Function CreateRecordSession(source As H264Broadcaster) As OutputSession
+        Dim folder As String = _recordSavePath
+        Try
+            System.IO.Directory.CreateDirectory(folder)
+            KeepExistingRecording(folder)
+        Catch ex As Exception
+            Throw New System.IO.IOException("保存先を使用できません: " & ex.Message, ex)
+        End Try
+
+        ' 断片化MP4: 停電や強制終了でも、途中までの録画が再生できる
+        Dim mp4Opts As String = If(USE_FRAGMENTED_MP4, "-segment_format_options movflags=+frag_keyframe+empty_moov+default_base_moof ", "")
+
+        ' 保存先は引数に書かず、作業フォルダとして渡す。
+        ' （-strftime は出力名全体を日時書式として扱うため、パスに % や一部の日本語が含まれると失敗する）
+        Dim args As String = CopyInputArgs() &
+            $"-f segment -segment_format mp4 {mp4Opts}-segment_time {_splitMinutes * 60} -segment_atclocktime 1 -reset_timestamps 1 -strftime 1 ""{RECORD_FILE_PREFIX}%Y%m%d_%H%M00.mp4"""
+        Return New OutputSession(FfmpegRunner.Start("録画", args, folder), source, RECORD_WRITE_TIMEOUT_MS)
+    End Function
+
+    ''' <summary>HWエンコーダの失敗と判断できる場合は、以降ソフトウェアエンコードに切り替える</summary>
+    Private Sub CheckEncoderFallback(encoder As FfmpegRunner, err As String)
+        If Not encoder.IsHardware OrElse _forceSoftwareEncoder OrElse Not encoder.LooksLikeEncoderFailure() Then Return
+        _forceSoftwareEncoder = True
+        BasFunction.WriteLog($"HWエンコーダを使用できないため、ソフトウェアに切り替えます: {err}")
+        Try
+            RaiseEvent EncoderFallback(err)
+        Catch ex As Exception
+        End Try
+    End Sub
     ''' <summary>
     ''' 配信・録画の状態が変わった時だけ、ログに残して画面へ通知する。
     ''' （5秒ごとの再起動が続いても、ログや通知があふれないようにする）

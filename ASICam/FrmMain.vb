@@ -911,48 +911,19 @@ Public Class FrmMain
     End Sub
 
     ' ==========================================================
-    ' ★【排他制御アジャスト】RTSP配信チェック変更時
+    ' RTSP配信・ローカル録画のチェック変更時（同時に使用できる）
     ' ==========================================================
     Private Sub ChkEnableStream_CheckedChanged(sender As Object, e As EventArgs) Handles ChkEnableStream.CheckedChanged
         If _isUpdatingUI Then Return
-
-        ' 💡【排他制御】配信がONになったら、録画を強制的にOFFにする
-        If ChkEnableStream.Checked Then
-            _isUpdatingUI = True
-            ChkRecord.Checked = False
-            _isUpdatingUI = False
-
-            ' 手動操作時は録画側のエラー色などもリセットしておく
-            LblRecordStatus.ForeColor = Color.FromKnownColor(KnownColor.ControlText)
-        End If
-
-        ' 手動操作時はエラー色をリセット
-        If Not _isUpdatingUI Then LblStreamStatus.ForeColor = Color.FromKnownColor(KnownColor.ControlText)
+        LblStreamStatus.ForeColor = Color.FromKnownColor(KnownColor.ControlText) ' エラー色をリセット
         ApplyOutputSettings()
     End Sub
 
-
-    ' ==========================================================
-    ' ★【排他制御アジャスト】ローカル録画チェック変更時
-    ' ==========================================================
     Private Sub ChkRecord_CheckedChanged(sender As Object, e As EventArgs) Handles ChkRecord.CheckedChanged
         If _isUpdatingUI Then Return
-
-        ' 💡【排他制御】録画がONになったら、配信を強制的にOFFにする
-        If ChkRecord.Checked Then
-            _isUpdatingUI = True
-            ChkEnableStream.Checked = False
-            _isUpdatingUI = False
-
-            ' 手動操作時は配信側のエラー色などもリセットしておく
-            LblStreamStatus.ForeColor = Color.FromKnownColor(KnownColor.ControlText)
-        End If
-
-        ' 手動操作時はエラー色をリセット
-        If Not _isUpdatingUI Then LblRecordStatus.ForeColor = Color.FromKnownColor(KnownColor.ControlText)
+        LblRecordStatus.ForeColor = Color.FromKnownColor(KnownColor.ControlText) ' エラー色をリセット
         ApplyOutputSettings()
     End Sub
-
     ''' <summary>
     ''' 配信と録画のON/OFF状態を組み合わせ、最適な設定をカメラへ送る共通メソッド
     ''' </summary>
@@ -968,8 +939,6 @@ Public Class FrmMain
             Return
         End If
 
-        ' 設定を操作し直したら、HWエンコーダを再挑戦するのでタイトル表示も戻す
-        Me.Text = _baseTitle
 
         Dim isStream As Boolean = ChkEnableStream.Checked
         Dim isRecord As Boolean = ChkRecord.Checked
@@ -1054,14 +1023,18 @@ Public Class FrmMain
         ' 7. RTSPサーバー(mediamtx.exe)の起動・終了管理（起動と復旧は配信ループが行う）
         If isStream Then
             BasFunction.RequestRtspServer()
-        Else
-            StopRtspServerIfOwned()
         End If
 
         ' 8. カメラクラスへ設定を流し込む
         ' 💡【修正】読み出した「retentionDays（保存日数）」と「splitMinutes（分割分数）」を一緒に送る
         Dim splitMin As Integer = My.Settings.RecordSplitTime
         BasFunction.ZWOCam.UpdateOutputState(isStream, url, isRecord, currentSavePath, retentionDays, splitMin)
+
+        ' 配信を止めてから、サーバーを終了させる
+        If Not isStream Then StopRtspServerIfOwned()
+
+        ' ソフトウェアへの切り替え表示は、HWエンコーダを再挑戦する時だけ消す
+        If Not BasFunction.ZWOCam.IsEncoderFallback Then Me.Text = _baseTitle
     End Sub
 
     ' ==========================================================

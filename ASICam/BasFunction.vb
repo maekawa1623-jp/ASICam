@@ -130,6 +130,24 @@ Module BasFunction
         Return New UriBuilder(uri) With {.Host = "127.0.0.1"}.Uri.AbsoluteUri
     End Function
 
+    ''' <summary>
+    ''' 配信先に接続できるか確かめ、できなければ例外を投げる。
+    ''' （接続できない相手を指定すると FFmpeg はエラーも出さずに固まるため、先に調べる）
+    ''' </summary>
+    Public Sub CheckRtspReachable(url As String)
+        Dim uri As Uri = Nothing
+        If Not Uri.TryCreate(url, UriKind.Absolute, uri) OrElse uri.Host = "" Then Throw New ArgumentException("配信先URLが正しくありません")
+        Dim port As Integer = If(uri.Port > 0, uri.Port, 554)
+        Using client As New System.Net.Sockets.TcpClient()
+            Dim connected As Boolean = False
+            Try
+                connected = client.ConnectAsync(uri.Host, port).Wait(3000)
+            Catch ex As AggregateException
+            End Try
+            If Not connected Then Throw New System.IO.IOException($"配信先に接続できません: {uri.Host}:{port}")
+        End Using
+    End Sub
+
     Private Function IsThisComputer(host As String) As Boolean
         If host.Equals("localhost", StringComparison.OrdinalIgnoreCase) OrElse
            host.Equals(Environment.MachineName, StringComparison.OrdinalIgnoreCase) Then Return True
@@ -449,12 +467,13 @@ Module BasFunction
         Return "ソフトウェア (libx264)"
     End Function
 
+    ' ※ -bf 0 は必須。録画・配信へ渡す生の H.264 には時刻が無く、Bフレームがあると順序を復元できない
     ''' <summary>
     ''' ソフトウェアエンコード（libx264）の引数
     ''' </summary>
     Public Function GetSoftwareEncoderArgs(fpsStr As String, gopSize As Integer) As String
         ' -pix_fmt yuv420p が無いと、BGR入力から High 4:4:4 で出力され、多くのブラウザ・再生機器で再生できない
-        Return $"-c:v libx264 -pix_fmt yuv420p -preset veryfast -tune zerolatency -crf 20 -b:v 8M -maxrate 8M -bufsize 4M -r {fpsStr} -g {gopSize} "
+        Return $"-c:v libx264 -pix_fmt yuv420p -preset veryfast -tune zerolatency -crf 20 -b:v 8M -maxrate 8M -bufsize 4M -r {fpsStr} -g {gopSize} -bf 0 "
     End Function
 
     ''' <summary>
@@ -490,17 +509,17 @@ Module BasFunction
 
         Select Case pref
             Case 1 ' QSV
-                If _hasIntel Then Return $"-c:v h264_qsv -preset fast -b:v 8M -maxrate 8M -bufsize 4M -r {fpsStr} -g {gopSize} " Else Return softwareArgs
+                If _hasIntel Then Return $"-c:v h264_qsv -preset fast -b:v 8M -maxrate 8M -bufsize 4M -r {fpsStr} -g {gopSize} -bf 0 " Else Return softwareArgs
             Case 2 ' NVENC
-                If _hasNvidia Then Return $"-c:v h264_nvenc -preset fast -b:v 8M -maxrate 8M -bufsize 4M -r {fpsStr} -g {gopSize} " Else Return softwareArgs
+                If _hasNvidia Then Return $"-c:v h264_nvenc -preset fast -b:v 8M -maxrate 8M -bufsize 4M -r {fpsStr} -g {gopSize} -bf 0 " Else Return softwareArgs
             Case 3 ' AMF
-                If _hasAmd Then Return $"-c:v h264_amf -quality speed -b:v 8M -maxrate 8M -bufsize 4M -r {fpsStr} -g {gopSize} " Else Return softwareArgs
+                If _hasAmd Then Return $"-c:v h264_amf -quality speed -b:v 8M -maxrate 8M -bufsize 4M -r {fpsStr} -g {gopSize} -bf 0 " Else Return softwareArgs
             Case 4 ' ソフトウェア
                 Return softwareArgs
             Case Else ' 0 (自動判定)
-                If _hasNvidia Then Return $"-c:v h264_nvenc -preset fast -b:v 8M -maxrate 8M -bufsize 4M -r {fpsStr} -g {gopSize} "
-                If _hasAmd Then Return $"-c:v h264_amf -quality speed -b:v 8M -maxrate 8M -bufsize 4M -r {fpsStr} -g {gopSize} "
-                If _hasIntel Then Return $"-c:v h264_qsv -preset fast -b:v 8M -maxrate 8M -bufsize 4M -r {fpsStr} -g {gopSize} "
+                If _hasNvidia Then Return $"-c:v h264_nvenc -preset fast -b:v 8M -maxrate 8M -bufsize 4M -r {fpsStr} -g {gopSize} -bf 0 "
+                If _hasAmd Then Return $"-c:v h264_amf -quality speed -b:v 8M -maxrate 8M -bufsize 4M -r {fpsStr} -g {gopSize} -bf 0 "
+                If _hasIntel Then Return $"-c:v h264_qsv -preset fast -b:v 8M -maxrate 8M -bufsize 4M -r {fpsStr} -g {gopSize} -bf 0 "
                 Return softwareArgs
         End Select
     End Function
