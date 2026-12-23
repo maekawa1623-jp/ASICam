@@ -169,23 +169,6 @@ Public Class FrmMain
         End If
     End Sub
 
-    ' 💡【修正版で追加】このアプリが起動した mediamtx だけを終了させる
-    Private Sub StopRtspServerIfOwned()
-        Try
-            If BasFunction._rtspServerOwned AndAlso BasFunction._rtspServerProcess IsNot Nothing AndAlso
-               Not BasFunction._rtspServerProcess.HasExited Then
-                BasFunction._rtspServerProcess.Kill()
-            End If
-        Catch ex As Exception
-        Finally
-            If BasFunction._rtspServerProcess IsNot Nothing Then
-                Try : BasFunction._rtspServerProcess.Dispose() : Catch : End Try
-            End If
-            BasFunction._rtspServerProcess = Nothing
-            BasFunction._rtspServerOwned = False
-        End Try
-    End Sub
-
     ' ==========================================================
     ' USB機器の抜き差しを自動検知するWindowsメッセージ処理
     ' ==========================================================
@@ -1007,27 +990,20 @@ Public Class FrmMain
 
         ' 3. 💡【ダイアログ排除】録画開始前の空き容量チェック
         If isRecord Then
-            Try
-                Dim root As String = System.IO.Path.GetPathRoot(currentSavePath)
-                Dim dInfo As New System.IO.DriveInfo(root)
-                If dInfo.IsReady Then
-                    Dim freeGB As Double = dInfo.AvailableFreeSpace / (1024.0 * 1024.0 * 1024.0)
+            ' NAS が応答しない時に画面が固まらないよう、3秒で打ち切る（録画中も5分ごとに確認する）
+            Dim freeGB As Double = 0
+            Dim check = Task.Run(Function() BasFunction.TryGetFreeSpaceGB(currentSavePath, freeGB))
+            If check.Wait(3000) AndAlso check.Result AndAlso freeGB < 10.0 Then
+                ' 録画フラグを強制的にOFFに戻す
+                _isUpdatingUI = True
+                ChkRecord.Checked = False
+                _isUpdatingUI = False
+                isRecord = False
 
-                    ' 💡【修正】5.0 から 10.0 に変更
-                    If freeGB < 10.0 Then
-                        ' 録画フラグを強制的にOFFに戻す
-                        _isUpdatingUI = True
-                        ChkRecord.Checked = False
-                        _isUpdatingUI = False
-                        isRecord = False
-
-                        ' ステータスバーだけを赤くして警告
-                        LblRecordStatus.Text = $"録画不可 (空き {freeGB:F1}GB)"
-                        LblRecordStatus.ForeColor = Color.Red
-                    End If
-                End If
-            Catch ex As Exception
-            End Try
+                ' ステータスバーだけを赤くして警告
+                LblRecordStatus.Text = $"録画不可 (空き {freeGB:F1}GB)"
+                LblRecordStatus.ForeColor = Color.Red
+            End If
         End If
 
         ' 4. バリデーション：配信ONの時だけURLを必須とする
@@ -1075,37 +1051,10 @@ Public Class FrmMain
             End If
         End If
 
-        ' 7. RTSPサーバー(mediamtx.exe)の自動起動・終了管理
+        ' 7. RTSPサーバー(mediamtx.exe)の起動・終了管理（起動と復旧は配信ループが行う）
         If isStream Then
-            Try
-                Dim alreadyRunning As Boolean =
-                    BasFunction._rtspServerProcess IsNot Nothing AndAlso Not BasFunction._rtspServerProcess.HasExited
-                Dim existingServers = System.Diagnostics.Process.GetProcessesByName("mediamtx")
-                If alreadyRunning Then
-                    ' 自分で起動済みのサーバーをそのまま使う
-                ElseIf existingServers.Length > 0 Then
-                    ' 💡【修正】他で起動済みの mediamtx は「借りる」だけで、終了はさせない
-                    BasFunction._rtspServerProcess = Nothing
-                    BasFunction._rtspServerOwned = False
-                Else
-                    Dim serverPath As String = System.IO.Path.Combine(Application.StartupPath, "mediamtx.exe")
-                    If System.IO.File.Exists(serverPath) Then
-                        ' 💡【修正】ここに System.Diagnostics. を付け足します
-                        Dim startInfo As New System.Diagnostics.ProcessStartInfo()
-                        startInfo.FileName = serverPath
-                        startInfo.CreateNoWindow = True
-                        startInfo.WindowStyle = System.Diagnostics.ProcessWindowStyle.Hidden
-                        startInfo.UseShellExecute = False
-                        BasFunction._rtspServerProcess = System.Diagnostics.Process.Start(startInfo)
-                        BasFunction._rtspServerOwned = (BasFunction._rtspServerProcess IsNot Nothing)
-
-                        System.Threading.Thread.Sleep(500)
-                    End If
-                End If
-            Catch ex As Exception
-            End Try
+            BasFunction.RequestRtspServer()
         Else
-            ' 💡【修正】自分で起動したサーバーだけを止める
             StopRtspServerIfOwned()
         End If
 

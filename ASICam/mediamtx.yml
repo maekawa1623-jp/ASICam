@@ -60,7 +60,16 @@ authMethod: internal
 # Internal authentication.
 # Enabled users.
 authInternalUsers:
-  # Default unprivileged user.
+  # [ASICam] Publishing is allowed from this PC only, so that others on the LAN cannot replace the stream.
+  - user: any
+    pass:
+    ips: ["127.0.0.1", "::1"]
+    permissions:
+      - action: publish
+        path:
+
+  # [ASICam] Viewing is allowed from any IP without a password.
+  # To require one, replace 'any' with a user name and set 'pass'.
   # Username. 'any' means any user, including anonymous ones.
   - user: any
     # Password. Not used in case of 'any' user.
@@ -70,12 +79,10 @@ authInternalUsers:
     # Permissions.
     permissions:
       # Available actions are: publish, read, playback, api, metrics, pprof.
-      - action: publish
+      - action: read
         # Paths can be set to further restrict access to a specific path.
         # An empty path means any path.
         # Regular expressions can be used by using a tilde as prefix.
-        path:
-      - action: read
         path:
       - action: playback
         path:
@@ -290,7 +297,8 @@ rtspTrustedProxies: []
 # Global settings -> RTMP server
 
 # Enable the RTMP server, which allows to publish and read streams with the RTMP protocol.
-rtmp: true
+# [ASICam] Disabled because the app only uses RTSP.
+rtmp: false
 # Use the secure protocol variant (RTMPS).
 # Available values are "no", "strict", "optional".
 rtmpEncryption: "no"
@@ -314,7 +322,8 @@ rtmpTrustedProxies: []
 # Global settings -> HLS server
 
 # Enable the HLS server, which allows to read streams with the HLS protocol.
-hls: true
+# [ASICam] Disabled because the app only uses RTSP.
+hls: false
 # Address of the TCP/HTTP listener.
 hlsAddress: :8888
 # Enable HTTPS.
@@ -377,7 +386,8 @@ hlsCDNSecret: ""
 # Global settings -> WebRTC server
 
 # Enable the WebRTC server, which allows to publish and read streams with the WebRTC protocol.
-webrtc: true
+# [ASICam] Disabled because the app only uses RTSP.
+webrtc: false
 # Address of the WebRTC TCP/HTTP listener.
 webrtcAddress: :8889
 # Enable HTTPS.
@@ -434,7 +444,8 @@ webrtcTrackGatherTimeout: 2s
 # Global settings -> SRT server
 
 # Enable the SRT server, which allows to publish and read streams with the SRT protocol.
-srt: true
+# [ASICam] Disabled because the app only uses RTSP.
+srt: false
 # Address of the UDP/SRT listener.
 srtAddress: :8890
 
@@ -442,7 +453,8 @@ srtAddress: :8890
 # MoQ server
 
 # Enable the MoQ (Media over QUIC) server, which allows to publish and read streams with the MoQ protocol.
-moq: true
+# [ASICam] Disabled because the app only uses RTSP.
+moq: false
 # Address of the TCP/HTTP2 listener.
 # This hosts the web client.
 moqHTTP2Address: :8892

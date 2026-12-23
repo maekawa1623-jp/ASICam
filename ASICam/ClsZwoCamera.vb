@@ -45,6 +45,10 @@ Public Class ClsZwoCamera
     Private Const CLEANUP_INTERVAL_MIN As Integer = 60
     Private Const DISK_CHECK_INTERVAL_MIN As Integer = 5
     Private Const DISK_CRITICAL_GB As Double = 10.0
+    ' FFmpeg へ渡す前の映像をためる上限（枚数と、合計メモリ量の両方で制限する）
+    Private Const QUEUE_MAX_FRAMES As Integer = 60
+    Private Const QUEUE_MIN_FRAMES As Integer = 3
+    Private Const QUEUE_MAX_BYTES As Long = 512L * 1024 * 1024
     ' 映像が届かない状態がこの時間（最低値）を超えたら「停止」とみなす
     Private Const CAPTURE_STALL_MIN_MS As Integer = 10000
     ' 停止中に SDK のキャプチャ再開を試みる間隔
@@ -384,6 +388,9 @@ Public Class ClsZwoCamera
         Dim isStalled As Boolean = False
         Dim recoveryCount As Integer = 0
 
+        Dim droppedFrames As Integer = 0
+        Dim lastDropLog As DateTime = DateTime.MinValue
+
         While _isCapturing
             ' 💡【修正】ループ全体を Try で保護。
             '   以前は1回の例外（OpenCV、イベントハンドラ等）でタスクが静かに終了し、
@@ -468,12 +475,19 @@ Public Class ClsZwoCamera
 
                             ' 💡 配信か録画のどちらかが動いていればキューに投入
                             If _isOutputRunning Then
-                                While _streamQueue.Count >= 60
+                                Dim queueLimit As Integer = GetQueueLimit(CLng(outFrame.Width) * outFrame.Height * 3)
+                                While _streamQueue.Count >= queueLimit
                                     Dim discarded As Mat = Nothing
                                     If _streamQueue.TryDequeue(discarded) Then
                                         If discarded IsNot Nothing Then discarded.Dispose()
+                                        droppedFrames += 1
                                     End If
                                 End While
+                                If droppedFrames > 0 AndAlso (DateTime.Now - lastDropLog).TotalSeconds >= 60 Then
+                                    BasFunction.WriteLog($"エンコードが追いつかず、映像を {droppedFrames} 枚捨てました。")
+                                    droppedFrames = 0
+                                    lastDropLog = DateTime.Now
+                                End If
                                 _streamQueue.Enqueue(outFrame.Clone())
                             End If
 
@@ -521,6 +535,14 @@ Public Class ClsZwoCamera
             End Try
         End While
     End Sub
+
+    ''' <summary>
+    ''' 1枚の大きさから、ためてよい枚数を決める（合計は 512MB か、搭載メモリの 1/8 の小さい方まで）
+    ''' </summary>
+    Public Shared Function GetQueueLimit(frameBytes As Long) As Integer
+        Dim budget As Long = Math.Min(QUEUE_MAX_BYTES, GC.GetGCMemoryInfo().TotalAvailableMemoryBytes \ 8)
+        Return CInt(Math.Clamp(budget \ Math.Max(1L, frameBytes), QUEUE_MIN_FRAMES, QUEUE_MAX_FRAMES))
+    End Function
 
     ''' <summary>
     ''' カメラを閉じて、同じカメラを探して開き直す（撮影スレッドから呼ぶ）。
@@ -659,10 +681,12 @@ Public Class ClsZwoCamera
         ''' <summary>エラー出力から「エンコーダが開けなかった」と判断できるか</summary>
         Public Function LooksLikeEncoderFailure() As Boolean
             Dim msg As String = LastError.ToLowerInvariant()
-            ' ※ 保存先パス等に偶然含まれにくい語だけで判定する
-            Return msg.Contains("encoder") OrElse msg.Contains("nvenc") OrElse msg.Contains("h264_qsv") OrElse
-                   msg.Contains("h264_amf") OrElse msg.Contains("amfrt") OrElse msg.Contains("mfx") OrElse
-                   msg.Contains("nvcuda")
+            ' ※ エンコーダ名（h264_amf 等）では判定しない。
+            '   配信先が切れただけのエラーにも「[vost#0:0/h264_amf] Error submitting a packet to the muxer」のように名前が含まれるため
+            Return msg.Contains("error while opening encoder") OrElse
+                   msg.Contains("unknown encoder") OrElse
+                   msg.Contains("frame to the encoder") OrElse
+                   msg.Contains("error encoding a frame")
         End Function
 
         Public Function Write(buffer As Byte(), size As Integer) As Boolean
@@ -837,10 +861,13 @@ Public Class ClsZwoCamera
                         End If
 
                         If streamRunner Is Nothing AndAlso DateTime.Now >= nextStreamStart Then
+                            ' RTSPサーバーが落ちていれば起動し直してから配信する
+                            BasFunction.EnsureRtspServer()
+
                             Dim encArgs As String = BasFunction.GetEncoderArgsFor(fpsStr, gopSize, lastW, lastH, _forceSoftwareEncoder)
                             Dim streamArgs As String = inputArgsHead & $"-s {lastW}x{lastH} -i - " &
                                 encArgs &
-                                $"-rtsp_transport tcp -f rtsp {curUrl}"
+                                $"-rtsp_transport tcp -f rtsp {BasFunction.ToPublishUrl(curUrl)}"
 
                             streamRunner = FfmpegRunner.Start("配信", exePath, streamArgs, BasFunction.IsHardwareEncoderArgs(encArgs), Application.StartupPath, startError)
                             If streamRunner Is Nothing Then
@@ -939,6 +966,7 @@ Public Class ClsZwoCamera
 
         If runner.IsHardware AndAlso Not _forceSoftwareEncoder AndAlso runner.LooksLikeEncoderFailure() Then
             _forceSoftwareEncoder = True
+            BasFunction.WriteLog($"HWエンコーダを使用できないため、ソフトウェアに切り替えます: {err}")
             Try
                 RaiseEvent EncoderFallback(err)
             Catch ex As Exception
@@ -1010,13 +1038,12 @@ Public Class ClsZwoCamera
 
             ' --- 🚨 B. 空き容量チェック ---
             If Not String.IsNullOrEmpty(savePath) Then
-                Dim root As String = System.IO.Path.GetPathRoot(System.IO.Path.GetFullPath(savePath))
-                Dim dInfo As New System.IO.DriveInfo(root)
-                If dInfo.IsReady Then
-                    Dim freeGB As Double = dInfo.AvailableFreeSpace / (1024.0 * 1024.0 * 1024.0)
-                    If freeGB < DISK_CRITICAL_GB Then
-                        RaiseEvent DiskSpaceCritical()
-                    End If
+                Dim freeGB As Double = 0
+                If Not BasFunction.TryGetFreeSpaceGB(savePath, freeGB) Then
+                    BasFunction.WriteLog("保存先の空き容量を確認できません: " & savePath)
+                ElseIf freeGB < DISK_CRITICAL_GB Then
+                    BasFunction.WriteLog($"空き容量が不足したため、録画を停止します (空き {freeGB:F1}GB)")
+                    RaiseEvent DiskSpaceCritical()
                 End If
             End If
 

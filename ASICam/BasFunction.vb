@@ -34,6 +34,143 @@ Module BasFunction
     Public _rtspServerOwned As Boolean = False
 
     ' ==========================================================
+    ' RTSPサーバー（mediamtx.exe）の起動・終了管理
+    '   画面側は「必要かどうか」を伝えるだけで、起動と復旧は配信ループが行う。
+    ' ==========================================================
+    Private ReadOnly _rtspLock As New Object()
+    Private _rtspServerWanted As Boolean = False
+    Private _rtspLastLog As String = ""
+
+    ''' <summary>配信を始める時に呼ぶ（以降、配信ループがサーバーの起動と復旧を行う）</summary>
+    Public Sub RequestRtspServer()
+        SyncLock _rtspLock
+            _rtspServerWanted = True
+            _rtspLastLog = ""
+        End SyncLock
+    End Sub
+
+    ''' <summary>サーバーが動いていなければ起動する。配信ループが FFmpeg を起動する直前に呼ぶ。</summary>
+    Public Sub EnsureRtspServer()
+        SyncLock _rtspLock
+            If Not _rtspServerWanted Then Return
+            Try
+                If _rtspServerProcess IsNot Nothing AndAlso Not _rtspServerProcess.HasExited Then Return
+                ReleaseRtspServerProcess()
+
+                ' 他で起動済みの mediamtx は「借りる」だけで、終了はさせない
+                Dim existing = System.Diagnostics.Process.GetProcessesByName("mediamtx")
+                For Each p In existing
+                    p.Dispose()
+                Next
+                If existing.Length > 0 Then Return
+
+                Dim serverPath As String = System.IO.Path.Combine(Application.StartupPath, "mediamtx.exe")
+                If Not System.IO.File.Exists(serverPath) Then
+                    LogRtsp("mediamtx.exe が見つかりません: " & serverPath)
+                    Return
+                End If
+
+                Dim startInfo As New System.Diagnostics.ProcessStartInfo()
+                startInfo.FileName = serverPath
+                ' mediamtx.yml は作業フォルダから読まれる。指定しないと、タスクスケジューラ等から
+                ' 起動した時に設定が見つからず、配信を拒否される。
+                startInfo.WorkingDirectory = Application.StartupPath
+                startInfo.CreateNoWindow = True
+                startInfo.UseShellExecute = False
+                _rtspServerProcess = System.Diagnostics.Process.Start(startInfo)
+                _rtspServerOwned = True
+
+                ' 起動直後に終了した場合（ポートの競合・設定の誤り等）は記録し、次の再試行に任せる
+                If _rtspServerProcess.WaitForExit(500) Then
+                    LogRtsp($"RTSPサーバーが起動直後に終了しました (終了コード {_rtspServerProcess.ExitCode})")
+                    ReleaseRtspServerProcess()
+                Else
+                    LogRtsp("RTSPサーバーを起動しました。", always:=True)
+                End If
+            Catch ex As Exception
+                LogRtsp("RTSPサーバーを起動できません: " & ex.Message)
+            End Try
+        End SyncLock
+    End Sub
+
+    ''' <summary>このアプリが起動した mediamtx だけを終了させる</summary>
+    Public Sub StopRtspServerIfOwned()
+        SyncLock _rtspLock
+            _rtspServerWanted = False
+            Try
+                If _rtspServerOwned AndAlso _rtspServerProcess IsNot Nothing AndAlso Not _rtspServerProcess.HasExited Then
+                    _rtspServerProcess.Kill()
+                End If
+            Catch ex As Exception
+            End Try
+            ReleaseRtspServerProcess()
+        End SyncLock
+    End Sub
+
+    Private Sub ReleaseRtspServerProcess()
+        If _rtspServerProcess IsNot Nothing Then _rtspServerProcess.Dispose()
+        _rtspServerProcess = Nothing
+        _rtspServerOwned = False
+    End Sub
+
+    ' 再試行のたびに同じ内容を書かないようにする
+    Private Sub LogRtsp(message As String, Optional always As Boolean = False)
+        If Not always AndAlso message = _rtspLastLog Then Return
+        _rtspLastLog = message
+        WriteLog(message)
+    End Sub
+
+    ''' <summary>
+    ''' FFmpeg の送信先URLを返す。画面のURLがこのPCを指す場合は 127.0.0.1 に置き換える。
+    ''' （mediamtx.yml で、配信の受付をこのPC自身からだけに制限しているため）
+    ''' </summary>
+    Public Function ToPublishUrl(url As String) As String
+        Dim uri As Uri = Nothing
+        If Not Uri.TryCreate(url, UriKind.Absolute, uri) OrElse Not IsThisComputer(uri.Host) Then Return url
+        Return New UriBuilder(uri) With {.Host = "127.0.0.1"}.Uri.AbsoluteUri
+    End Function
+
+    Private Function IsThisComputer(host As String) As Boolean
+        If host.Equals("localhost", StringComparison.OrdinalIgnoreCase) OrElse
+           host.Equals(Environment.MachineName, StringComparison.OrdinalIgnoreCase) Then Return True
+        Dim ip As System.Net.IPAddress = Nothing
+        If Not System.Net.IPAddress.TryParse(host, ip) Then Return False
+        If System.Net.IPAddress.IsLoopback(ip) Then Return True
+        Try
+            Return System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces().
+                Any(Function(ni) ni.GetIPProperties().UnicastAddresses.Any(Function(a) a.Address.Equals(ip)))
+        Catch ex As Exception
+            Return False
+        End Try
+    End Function
+
+    <System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet:=System.Runtime.InteropServices.CharSet.Unicode, SetLastError:=True, EntryPoint:="GetDiskFreeSpaceExW")>
+    Private Function GetDiskFreeSpaceEx(directory As String, ByRef freeForUser As ULong, ByRef total As ULong, ByRef totalFree As ULong) As <System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)> Boolean
+    End Function
+
+    ''' <summary>
+    ''' 保存先の空き容量(GB)を取得する。DriveInfo と違い、NAS（\\server\share）でも取得できる。
+    ''' </summary>
+    Public Function TryGetFreeSpaceGB(folder As String, ByRef freeGB As Double) As Boolean
+        Try
+            Dim target As String = System.IO.Path.GetFullPath(folder)
+            ' まだ作られていないフォルダなら、存在する親フォルダで調べる
+            While Not System.IO.Directory.Exists(target)
+                target = System.IO.Path.GetDirectoryName(target)
+                If String.IsNullOrEmpty(target) Then Return False
+            End While
+            If Not target.EndsWith("\"c) Then target &= "\"
+
+            Dim freeForUser, total, totalFree As ULong
+            If Not GetDiskFreeSpaceEx(target, freeForUser, total, totalFree) Then Return False
+            freeGB = freeForUser / (1024.0 * 1024.0 * 1024.0)
+            Return True
+        Catch ex As Exception
+            Return False
+        End Try
+    End Function
+
+    ' ==========================================================
     ' 動作ログ（無人運用中に何が起きたかを後から確認するため）
     '   保存先: %LOCALAPPDATA%\ASICam\logs\ASICam_yyyyMMdd.log（30日で自動削除）
     ' ==========================================================
