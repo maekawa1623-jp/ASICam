@@ -17,6 +17,21 @@ Public Class ClsZwoCamera
     ' 💡【修正版で追加】ハードウェアエンコーダが使えずソフトウェアに切り替えたことを通知するイベント
     Public Event EncoderFallback(ByVal reason As String)
 
+    ' 配信・録画が「実際に」動いているかを通知するイベント（detail は失敗時の詳細）
+    Public Enum OutputKind
+        Stream
+        Record
+    End Enum
+    Public Enum OutputState
+        Starting
+        Running
+        Failed
+    End Enum
+    Public Event OutputStatusChanged(ByVal kind As OutputKind, ByVal state As OutputState, ByVal detail As String)
+
+    ' USB切断からの復帰でカメラを開き直し、カメラIDが変わったことを通知するイベント
+    Public Event CameraIdChanged(ByVal newId As Integer)
+
     ' ==========================================================
     ' 💡【修正版で追加】動作パラメータ
     ' ==========================================================
@@ -34,6 +49,12 @@ Public Class ClsZwoCamera
     Private Const CAPTURE_STALL_MIN_MS As Integer = 10000
     ' 停止中に SDK のキャプチャ再開を試みる間隔
     Private Const CAPTURE_RECOVERY_INTERVAL_SEC As Integer = 30
+    ' 停止を検知してから、最初の復帰を試みるまでの時間（画面側がカメラへの問い合わせを止める猶予）
+    Private Const CAPTURE_FIRST_RECOVERY_SEC As Integer = 5
+    ' FFmpeg がこの時間動き続けたら「正常に動作中」とみなす
+    Private Const FFMPEG_HEALTHY_SEC As Integer = 5
+    ' FFmpeg が映像をこの時間受け取らなければ「固まった」とみなして止める（配信先が無い時などに起きる）
+    Private Const FFMPEG_WRITE_TIMEOUT_MS As Integer = 10000
     ' 録画ファイル名の接頭辞（自動削除はこの名前のファイルだけを対象にする）
     Public Const RECORD_FILE_PREFIX As String = "ASICam_"
     ' True: 断片化MP4で保存する（停電・強制終了でも途中までのファイルが再生できる）
@@ -43,6 +64,11 @@ Public Class ClsZwoCamera
     Private _cameraId As Integer = -1
     Private _camWidth As Integer
     Private _camHeight As Integer
+    Private _startX As Integer = 0
+    Private _startY As Integer = 0
+    ' 復帰時に「同じカメラ」を探すための情報
+    Private _cameraName As String = ""
+    Private _cameraSerial As String = ""
     Private _bufferSize As Integer
     Private _bufferPtr As IntPtr = IntPtr.Zero
     Private _isCapturing As Boolean = False
@@ -74,6 +100,10 @@ Public Class ClsZwoCamera
 
     ' 💡【修正版で追加】お掃除・容量チェックが重複して走らないようにするフラグ（0=空き, 1=実行中）
     Private _housekeepingBusy As Integer = 0
+
+    ' 出力ループへの依頼フラグ（状態の再通知 / FFmpeg の再起動）
+    Private _statusResendRequested As Boolean = False
+    Private _outputRestartRequested As Boolean = False
 
     ' ★カメラの実際のFPSをリアルタイムに追跡する変数
     Private _currentFps As Double = 30.0
@@ -158,7 +188,14 @@ Public Class ClsZwoCamera
             Return False
         End If
 
+        ' 前に接続していたカメラの設定値を、復帰時に送らないようにする
+        ASI_SDK.ClearRememberedControls()
+
         _cameraId = cameraId
+        _cameraName = info.Name
+        _cameraSerial = ReadSerial(cameraId)
+        _startX = 0
+        _startY = 0
         _camWidth = info.MaxWidth
         _camHeight = info.MaxHeight
         _isColorCam = (info.IsColorCam = 1)
@@ -216,6 +253,8 @@ Public Class ClsZwoCamera
 
         If res = 0 Then
             ASI_SDK.ASISetStartPos(_cameraId, startX, startY)
+            _startX = startX
+            _startY = startY
             _currentBin = bin
             _camWidth = w
             _camHeight = h
@@ -252,6 +291,9 @@ Public Class ClsZwoCamera
 
         ' 設定が操作されたら、HWエンコーダをもう一度試せるようにする
         _forceSoftwareEncoder = False
+
+        ' 画面の表示が「開始中」に戻るので、現在の状態をもう一度通知させる
+        _statusResendRequested = True
 
         ' 💡 配信または録画の「どちらか片方でもON」なら、裏方のFFmpeg出力ループを動かす
         Dim shouldOutput As Boolean = _isStreamEnabled OrElse _isRecordEnabled
@@ -316,7 +358,7 @@ Public Class ClsZwoCamera
             _isCapturing = False
             If _captureTask IsNot Nothing Then
                 Try
-                    _captureTask.Wait(12000)
+                    _captureTask.Wait(20000)
                 Catch ex As Exception
                 End Try
                 _captureTask = Nothing
@@ -340,6 +382,7 @@ Public Class ClsZwoCamera
         Dim lastFrameTime As DateTime = DateTime.Now
         Dim lastRecoveryTime As DateTime = DateTime.Now
         Dim isStalled As Boolean = False
+        Dim recoveryCount As Integer = 0
 
         While _isCapturing
             ' 💡【修正】ループ全体を Try で保護。
@@ -363,6 +406,9 @@ Public Class ClsZwoCamera
                     lastFrameTime = DateTime.Now
                     If isStalled Then
                         isStalled = False
+                        BasFunction.WriteLog("カメラの映像が復帰しました。")
+                        ' 停止していた時間が静止画で埋まらないよう、FFmpeg を起動し直す
+                        _outputRestartRequested = True
                         SafeRaiseCaptureStalled(False)
                     End If
 
@@ -448,14 +494,22 @@ Public Class ClsZwoCamera
                     If (DateTime.Now - lastFrameTime).TotalMilliseconds > stallLimitMs Then
                         If Not isStalled Then
                             isStalled = True
+                            lastRecoveryTime = DateTime.Now.AddSeconds(CAPTURE_FIRST_RECOVERY_SEC - CAPTURE_RECOVERY_INTERVAL_SEC)
+                            recoveryCount = 0
+                            BasFunction.WriteLog("カメラから映像が届きません。自動復帰を開始します。")
                             SafeRaiseCaptureStalled(True)
                         End If
 
                         If (DateTime.Now - lastRecoveryTime).TotalSeconds >= CAPTURE_RECOVERY_INTERVAL_SEC Then
+                            ' 初回はキャプチャの再開だけを試し、だめならカメラを開き直す（USBの抜き差しに対応）
+                            recoveryCount += 1
+                            Dim restarted As Boolean = False
+                            If recoveryCount = 1 Then
+                                ASI_SDK.ASIStopVideoCapture(_cameraId)
+                                restarted = (ASI_SDK.ASIStartVideoCapture(_cameraId) = 0)
+                            End If
+                            If Not restarted Then TryReopenCamera()
                             lastRecoveryTime = DateTime.Now
-                            System.Diagnostics.Debug.WriteLine("映像停止を検知。キャプチャの再開を試みます。")
-                            ASI_SDK.ASIStopVideoCapture(_cameraId)
-                            ASI_SDK.ASIStartVideoCapture(_cameraId)
                         End If
                     End If
                     Thread.Sleep(10)
@@ -467,6 +521,52 @@ Public Class ClsZwoCamera
             End Try
         End While
     End Sub
+
+    ''' <summary>
+    ''' カメラを閉じて、同じカメラを探して開き直す（撮影スレッドから呼ぶ）。
+    ''' 解像度・ビニング・ゲイン・冷却などは切断前の設定に戻す。
+    ''' </summary>
+    Private Function TryReopenCamera() As Boolean
+        SyncLock ASI_SDK.Gate
+            ASI_SDK.ASIStopVideoCapture(_cameraId)
+            ASI_SDK.ASICloseCamera(_cameraId)
+
+            For i As Integer = 0 To ASI_SDK.ASIGetNumOfConnectedCameras() - 1
+                If Not _isCapturing Then Return False ' 切断操作が行われた
+
+                Dim info As New ASI_SDK.ASI_CAMERA_INFO()
+                If ASI_SDK.ASIGetCameraProperty(info, i) <> 0 OrElse info.Name <> _cameraName Then Continue For
+                If ASI_SDK.ASIOpenCamera(info.CameraID) <> 0 Then Continue For
+
+                If TryRestoreCamera(info.CameraID) Then
+                    Dim idChanged As Boolean = (_cameraId <> info.CameraID)
+                    _cameraId = info.CameraID
+                    BasFunction.WriteLog($"カメラを開き直しました: {info.Name} (ID={info.CameraID})")
+                    If idChanged Then RaiseEvent CameraIdChanged(info.CameraID)
+                    Return True
+                End If
+                ASI_SDK.ASICloseCamera(info.CameraID)
+            Next
+        End SyncLock
+        Return False
+    End Function
+
+    Private Function TryRestoreCamera(id As Integer) As Boolean
+        If ASI_SDK.ASIInitCamera(id) <> 0 Then Return False
+        ' 同じ機種が複数台ある時に、別のカメラを開かないようにする
+        If _cameraSerial <> "" AndAlso ReadSerial(id) <> _cameraSerial Then Return False
+        If ASI_SDK.ASISetROIFormat(id, _camWidth, _camHeight, _currentBin, ASI_SDK.ASI_IMG_TYPE.ASI_IMG_RAW8) <> 0 Then Return False
+        ASI_SDK.ASISetStartPos(id, _startX, _startY)
+        ASI_SDK.ReapplyRememberedControls(id)
+        Return ASI_SDK.ASIStartVideoCapture(id) = 0
+    End Function
+
+    ''' <summary>シリアル番号を返す（非対応の機種では空文字）</summary>
+    Private Shared Function ReadSerial(id As Integer) As String
+        Dim sn(7) As Byte
+        If ASI_SDK.ASIGetSerialNumber(id, sn) <> 0 Then Return ""
+        Return Convert.ToHexString(sn)
+    End Function
 
     Private Sub SafeRaiseCaptureStalled(isStalled As Boolean)
         Try
@@ -487,6 +587,7 @@ Public Class ClsZwoCamera
 
         Public ReadOnly Property Name As String
         Public ReadOnly Property IsHardware As Boolean
+        Public ReadOnly Property StartedAt As DateTime = DateTime.Now
 
         Private Sub New(name As String, proc As System.Diagnostics.Process, isHardware As Boolean)
             Me.Name = name
@@ -494,10 +595,11 @@ Public Class ClsZwoCamera
             Me.IsHardware = isHardware
         End Sub
 
-        Public Shared Function Start(name As String, exePath As String, args As String, isHardware As Boolean) As FfmpegRunner
+        Public Shared Function Start(name As String, exePath As String, args As String, isHardware As Boolean, workingDir As String, ByRef startError As String) As FfmpegRunner
             Dim startInfo As New System.Diagnostics.ProcessStartInfo()
             startInfo.FileName = exePath
             startInfo.Arguments = args
+            startInfo.WorkingDirectory = workingDir
             startInfo.UseShellExecute = False
             startInfo.RedirectStandardInput = True
             startInfo.RedirectStandardError = True
@@ -513,7 +615,7 @@ Public Class ClsZwoCamera
                 p.BeginErrorReadLine()
                 Return runner
             Catch ex As Exception
-                System.Diagnostics.Debug.WriteLine($"{name}FFmpeg起動失敗: {ex.Message}")
+                startError = "FFmpegを起動できません: " & ex.Message
                 Try : p.Dispose() : Catch : End Try
                 Return Nothing
             End Try
@@ -546,6 +648,14 @@ Public Class ClsZwoCamera
             End Get
         End Property
 
+        ''' <summary>終了済みプロセスのエラー出力を最後まで読み切る</summary>
+        Public Sub DrainErrors()
+            Try
+                If _proc IsNot Nothing AndAlso _proc.HasExited Then _proc.WaitForExit()
+            Catch ex As Exception
+            End Try
+        End Sub
+
         ''' <summary>エラー出力から「エンコーダが開けなかった」と判断できるか</summary>
         Public Function LooksLikeEncoderFailure() As Boolean
             Dim msg As String = LastError.ToLowerInvariant()
@@ -558,9 +668,14 @@ Public Class ClsZwoCamera
         Public Function Write(buffer As Byte(), size As Integer) As Boolean
             Try
                 If Not IsAlive Then Return False
-                _proc.StandardInput.BaseStream.Write(buffer, 0, size)
-                _proc.StandardInput.BaseStream.Flush()
-                Return True
+                If _proc.StandardInput.BaseStream.WriteAsync(buffer, 0, size).Wait(FFMPEG_WRITE_TIMEOUT_MS) Then Return True
+
+                SyncLock _errLock
+                    _errLines.Add("FFmpegが応答しないため停止しました（配信先に接続できない可能性があります）")
+                End SyncLock
+                _proc.Kill()
+                _proc.WaitForExit(2000)
+                Return False
             Catch ex As Exception
                 System.Diagnostics.Debug.WriteLine($"FFmpeg Pipe Write Error ({Name}): {ex.Message}")
                 Return False
@@ -614,6 +729,11 @@ Public Class ClsZwoCamera
 
         Dim videoBuffer() As Byte = Nothing
 
+        ' 画面へ最後に通知した状態
+        Dim streamState As OutputState = OutputState.Starting
+        Dim recordState As OutputState = OutputState.Starting
+        Dim startError As String = ""
+
         Dim lastCleanupTime As DateTime = DateTime.MinValue ' 初回はすぐに実行
         Dim lastDiskCheckTime As DateTime = DateTime.MinValue
 
@@ -663,8 +783,17 @@ Public Class ClsZwoCamera
                     Dim curSplit As Integer = _splitMinutes
                     Dim curEncoderPref As Integer = My.Settings.EncoderPreference
 
+                    If _statusResendRequested Then
+                        _statusResendRequested = False
+                        streamState = OutputState.Starting
+                        recordState = OutputState.Starting
+                    End If
+
+                    Dim restartRequested As Boolean = _outputRestartRequested
+                    _outputRestartRequested = False
+
                     ' 1. 解像度・ON/OFF・URL・保存先・分割時間・エンコーダ設定のいずれかが変わったか？
-                    Dim baseChanged As Boolean =
+                    Dim baseChanged As Boolean = restartRequested OrElse
                         lastW <> frame.Width OrElse lastH <> frame.Height OrElse
                         lastStreamState <> curStream OrElse lastRecordState <> curRecord OrElse
                         (curStream AndAlso lastUrl <> curUrl) OrElse
@@ -701,6 +830,7 @@ Public Class ClsZwoCamera
                     If curStream Then
                         If streamRunner IsNot Nothing AndAlso Not streamRunner.IsAlive Then
                             HandleRunnerDied(streamRunner)
+                            ReportOutput(OutputKind.Stream, OutputState.Failed, streamRunner.LastError, streamState)
                             streamRunner.StopGracefully(0)
                             streamRunner = Nothing
                             nextStreamStart = DateTime.Now.AddSeconds(FFMPEG_RESTART_BACKOFF_SEC)
@@ -712,8 +842,15 @@ Public Class ClsZwoCamera
                                 encArgs &
                                 $"-rtsp_transport tcp -f rtsp {curUrl}"
 
-                            streamRunner = FfmpegRunner.Start("配信", exePath, streamArgs, BasFunction.IsHardwareEncoderArgs(encArgs))
-                            If streamRunner Is Nothing Then nextStreamStart = DateTime.Now.AddSeconds(FFMPEG_RESTART_BACKOFF_SEC)
+                            streamRunner = FfmpegRunner.Start("配信", exePath, streamArgs, BasFunction.IsHardwareEncoderArgs(encArgs), Application.StartupPath, startError)
+                            If streamRunner Is Nothing Then
+                                nextStreamStart = DateTime.Now.AddSeconds(FFMPEG_RESTART_BACKOFF_SEC)
+                                ReportOutput(OutputKind.Stream, OutputState.Failed, startError, streamState)
+                            End If
+                        End If
+
+                        If streamRunner IsNot Nothing AndAlso (DateTime.Now - streamRunner.StartedAt).TotalSeconds >= FFMPEG_HEALTHY_SEC Then
+                            ReportOutput(OutputKind.Stream, OutputState.Running, "", streamState)
                         End If
                     End If
 
@@ -723,14 +860,13 @@ Public Class ClsZwoCamera
                     If curRecord Then
                         If recordRunner IsNot Nothing AndAlso Not recordRunner.IsAlive Then
                             HandleRunnerDied(recordRunner)
+                            ReportOutput(OutputKind.Record, OutputState.Failed, recordRunner.LastError, recordState)
                             recordRunner.StopGracefully(0)
                             recordRunner = Nothing
                             nextRecordStart = DateTime.Now.AddSeconds(FFMPEG_RESTART_BACKOFF_SEC)
                         End If
 
                         If recordRunner Is Nothing AndAlso DateTime.Now >= nextRecordStart Then
-                            Dim normalPath As String = curSavePath.Replace("\", "/")
-                            If Not System.IO.Directory.Exists(curSavePath) Then System.IO.Directory.CreateDirectory(curSavePath)
 
                             Dim splitSeconds As Integer = curSplit * 60
 
@@ -741,12 +877,27 @@ Public Class ClsZwoCamera
                             End If
 
                             Dim encArgs As String = BasFunction.GetEncoderArgsFor(fpsStr, gopSize, lastW, lastH, _forceSoftwareEncoder)
+                            ' 保存先は引数に書かず、作業フォルダとして渡す。
+                            ' （-strftime は出力名全体を日時書式として扱うため、パスに % や一部の日本語が含まれると失敗する）
                             Dim recordArgs As String = inputArgsHead & $"-s {lastW}x{lastH} -i - " &
                                 encArgs &
-                                $"-f segment -segment_format mp4 {mp4Opts}-segment_time {splitSeconds} -segment_atclocktime 1 -reset_timestamps 1 -strftime 1 ""{normalPath}/{RECORD_FILE_PREFIX}%Y%m%d_%H%M00.mp4"""
+                                $"-f segment -segment_format mp4 {mp4Opts}-segment_time {splitSeconds} -segment_atclocktime 1 -reset_timestamps 1 -strftime 1 ""{RECORD_FILE_PREFIX}%Y%m%d_%H%M00.mp4"""
 
-                            recordRunner = FfmpegRunner.Start("録画", exePath, recordArgs, BasFunction.IsHardwareEncoderArgs(encArgs))
-                            If recordRunner Is Nothing Then nextRecordStart = DateTime.Now.AddSeconds(FFMPEG_RESTART_BACKOFF_SEC)
+                            Try
+                                System.IO.Directory.CreateDirectory(curSavePath)
+                                KeepExistingRecording(curSavePath)
+                                recordRunner = FfmpegRunner.Start("録画", exePath, recordArgs, BasFunction.IsHardwareEncoderArgs(encArgs), curSavePath, startError)
+                            Catch ex As Exception
+                                startError = "保存先を使用できません: " & ex.Message
+                            End Try
+                            If recordRunner Is Nothing Then
+                                nextRecordStart = DateTime.Now.AddSeconds(FFMPEG_RESTART_BACKOFF_SEC)
+                                ReportOutput(OutputKind.Record, OutputState.Failed, startError, recordState)
+                            End If
+                        End If
+
+                        If recordRunner IsNot Nothing AndAlso (DateTime.Now - recordRunner.StartedAt).TotalSeconds >= FFMPEG_HEALTHY_SEC Then
+                            ReportOutput(OutputKind.Record, OutputState.Running, "", recordState)
                         End If
                     End If
 
@@ -782,6 +933,7 @@ Public Class ClsZwoCamera
     ''' HWエンコーダの失敗と判断できる場合は、以降ソフトウェアエンコードに切り替える。
     ''' </summary>
     Private Sub HandleRunnerDied(runner As FfmpegRunner)
+        runner.DrainErrors()
         Dim err As String = runner.LastError
         System.Diagnostics.Debug.WriteLine($"FFmpeg ({runner.Name}) が終了しました: {err}")
 
@@ -792,6 +944,42 @@ Public Class ClsZwoCamera
             Catch ex As Exception
             End Try
         End If
+    End Sub
+
+    ''' <summary>
+    ''' 配信・録画の状態が変わった時だけ、ログに残して画面へ通知する。
+    ''' （5秒ごとの再起動が続いても、ログや通知があふれないようにする）
+    ''' </summary>
+    Private Sub ReportOutput(kind As OutputKind, state As OutputState, detail As String, ByRef lastState As OutputState)
+        If state = lastState Then Return
+        lastState = state
+
+        Dim label As String = If(kind = OutputKind.Stream, "配信", "録画")
+        If state = OutputState.Failed Then
+            If String.IsNullOrWhiteSpace(detail) Then detail = "FFmpegが予期せず終了しました"
+            BasFunction.WriteLog($"{label}に失敗しました（自動で再試行します）: {detail}")
+        Else
+            BasFunction.WriteLog($"{label}が正常に動作しています。")
+        End If
+
+        Try
+            RaiseEvent OutputStatusChanged(kind, state, detail)
+        Catch ex As Exception
+        End Try
+    End Sub
+
+    ''' <summary>
+    ''' 同じ分の中で録画を再開すると、同名のファイルを上書きしてしまうため、
+    ''' 既にあるファイルを「_1」「_2」… を付けた名前に変えて残す。
+    ''' </summary>
+    Private Shared Sub KeepExistingRecording(folder As String)
+        Dim baseName As String = System.IO.Path.Combine(folder, RECORD_FILE_PREFIX & DateTime.Now.ToString("yyyyMMdd_HHmm00", Globalization.CultureInfo.InvariantCulture))
+        If Not System.IO.File.Exists(baseName & ".mp4") Then Return
+        Dim n As Integer = 1
+        While System.IO.File.Exists($"{baseName}_{n}.mp4")
+            n += 1
+        End While
+        System.IO.File.Move(baseName & ".mp4", $"{baseName}_{n}.mp4")
     End Sub
 
     ''' <summary>

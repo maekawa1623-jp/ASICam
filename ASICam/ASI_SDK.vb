@@ -1,6 +1,7 @@
 ﻿Imports System.Runtime.InteropServices
 
-Public Class ASI_SDK
+' ※ ASISetControlValue / ASIGetControlValue は、排他制御と設定値の記憶を行う ASI_SDK_Safe.vb 側にあります
+Partial Public Class ASI_SDK
 
     Const DLL_PATH As String = "ASICamera2.dll"
 
@@ -82,8 +83,8 @@ Public Class ASI_SDK
     Public Shared Function ASISetROIFormat(ByVal iCameraID As Integer, ByVal iWidth As Integer, ByVal iHeight As Integer, ByVal iBin As Integer, ByVal Img_type As ASI_IMG_TYPE) As Integer ' [cite: 248]
     End Function
 
-    <DllImport(DLL_PATH, CallingConvention:=CallingConvention.Cdecl)>
-    Public Shared Function ASISetControlValue(ByVal iCameraID As Integer, ByVal ControlType As ASI_CONTROL_TYPE, ByVal lValue As Integer, ByVal bAuto As Integer) As Integer ' [cite: 240]
+    <DllImport(DLL_PATH, CallingConvention:=CallingConvention.Cdecl, EntryPoint:="ASISetControlValue")>
+    Private Shared Function NativeSetControlValue(ByVal iCameraID As Integer, ByVal ControlType As ASI_CONTROL_TYPE, ByVal lValue As Integer, ByVal bAuto As Integer) As Integer ' [cite: 240]
     End Function
 
     <DllImport(DLL_PATH, CallingConvention:=CallingConvention.Cdecl)>
@@ -116,8 +117,8 @@ Public Class ASI_SDK
     End Function
 
     ' --- ASI_SDK.vb への追加 ---
-    <DllImport(DLL_PATH, CallingConvention:=CallingConvention.Cdecl)>
-    Public Shared Function ASIGetControlValue(ByVal iCameraID As Integer, ByVal ControlType As ASI_CONTROL_TYPE, ByRef plValue As Integer, ByRef pbAuto As Integer) As Integer ' [cite: 233]
+    <DllImport(DLL_PATH, CallingConvention:=CallingConvention.Cdecl, EntryPoint:="ASIGetControlValue")>
+    Private Shared Function NativeGetControlValue(ByVal iCameraID As Integer, ByVal ControlType As ASI_CONTROL_TYPE, ByRef plValue As Integer, ByRef pbAuto As Integer) As Integer ' [cite: 233]
     End Function
 
     ' --- ASI_SDK.vb 内に構造体を追加 ---
@@ -150,5 +151,10 @@ Public Class ASI_SDK
     ' ★この1行を ASI_SDK.vb の関数宣言ブロックに追記してください
     <DllImport(DLL_PATH, CallingConvention:=CallingConvention.Cdecl)>
     Public Shared Function ASISetStartPos(ByVal iCameraID As Integer, ByVal iStartX As Integer, ByVal iStartY As Integer) As Integer
+    End Function
+
+    ' カメラ固有のシリアル番号（8バイト）。オープン後に取得できる。非対応の機種ではエラーが返る。
+    <DllImport(DLL_PATH, CallingConvention:=CallingConvention.Cdecl)>
+    Public Shared Function ASIGetSerialNumber(ByVal iCameraID As Integer, <Out, MarshalAs(UnmanagedType.LPArray, SizeConst:=8)> ByVal pSN As Byte()) As Integer
     End Function
 End Class

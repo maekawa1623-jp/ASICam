@@ -21,6 +21,7 @@ Public Class FrmMain
     Private Sub FrmMain_Load(sender As Object, e As EventArgs) Handles MyBase.Load
 
         _baseTitle = Me.Text
+        StsMain.ShowItemToolTips = True ' エラーの詳細をツールチップで見られるようにする
 
         ' 起動時にカメラリストを自動取得
         RefreshCameraList()
@@ -148,6 +149,8 @@ Public Class FrmMain
         AddHandler ZWOCam.DiskSpaceCritical, AddressOf ZWOCam_DiskSpaceCritical
         AddHandler ZWOCam.CaptureStalled, AddressOf ZWOCam_CaptureStalled
         AddHandler ZWOCam.EncoderFallback, AddressOf ZWOCam_EncoderFallback
+        AddHandler ZWOCam.OutputStatusChanged, AddressOf ZWOCam_OutputStatusChanged
+        AddHandler ZWOCam.CameraIdChanged, AddressOf ZWOCam_CameraIdChanged
     End Sub
 
     Private Sub UnhookCameraEvents()
@@ -155,6 +158,8 @@ Public Class FrmMain
         RemoveHandler ZWOCam.DiskSpaceCritical, AddressOf ZWOCam_DiskSpaceCritical
         RemoveHandler ZWOCam.CaptureStalled, AddressOf ZWOCam_CaptureStalled
         RemoveHandler ZWOCam.EncoderFallback, AddressOf ZWOCam_EncoderFallback
+        RemoveHandler ZWOCam.OutputStatusChanged, AddressOf ZWOCam_OutputStatusChanged
+        RemoveHandler ZWOCam.CameraIdChanged, AddressOf ZWOCam_CameraIdChanged
     End Sub
 
     ' 💡【修正版で追加】冷却カメラは切断前に冷却をOFFにする
@@ -1043,10 +1048,13 @@ Public Class FrmMain
         BtnSetSavePath.Enabled = Not isRecord
 
         ' 6. 💡【独立表示】ステータスラベルの更新
+        ' ※「配信中」「録画中」は、実際に動き出したことを確認してから表示する（ZWOCam_OutputStatusChanged）
+        LblStreamStatus.ToolTipText = ""
+        LblRecordStatus.ToolTipText = ""
         ' --- 配信ステータス ---
         If isStream Then
-            LblStreamStatus.Text = "配信中 (ON)"
-            LblStreamStatus.ForeColor = Color.Red
+            LblStreamStatus.Text = "配信: 開始中..."
+            LblStreamStatus.ForeColor = Color.FromKnownColor(KnownColor.ControlText)
         Else
             ' エラー赤文字が出ている場合を除き、通常OFFに戻す
             If LblStreamStatus.ForeColor <> Color.Red Then
@@ -1057,8 +1065,8 @@ Public Class FrmMain
 
         ' --- 録画ステータス ---
         If isRecord Then
-            LblRecordStatus.Text = "録画中 (ON)"
-            LblRecordStatus.ForeColor = Color.DarkGreen ' 録画は緑色で安心感を
+            LblRecordStatus.Text = "録画: 開始中..."
+            LblRecordStatus.ForeColor = Color.FromKnownColor(KnownColor.ControlText)
         Else
             ' 容量不足で赤文字の警告が出ている場合は上書きせずに残す
             If LblRecordStatus.ForeColor <> Color.Red Then
@@ -1149,6 +1157,11 @@ Public Class FrmMain
             Return
         End If
 
+        If CamID = -1 Then Return ' 既に切断済み
+
+        ' 停止中はカメラへの定期問い合わせを止める（復帰処理と重なって画面が固まるのを防ぐ）
+        TmrUIUpdate.Enabled = Not isStalled
+
         If isStalled Then
             LblStatusFps.Text = "FPS: -- (映像停止・再接続中)"
             LblStatusFps.ForeColor = Color.Red
@@ -1172,6 +1185,51 @@ Public Class FrmMain
 
         ' 無人運用を想定し、ダイアログは出さずタイトルに表示する
         Me.Text = $"{_baseTitle} - HWエンコーダ使用不可のためソフトウェアで動作中"
+    End Sub
+
+    ' ==========================================================
+    ' 配信・録画が実際に動き出した／失敗した時の表示
+    ' ==========================================================
+    Private Sub ZWOCam_OutputStatusChanged(kind As ClsZwoCamera.OutputKind, state As ClsZwoCamera.OutputState, detail As String)
+        If Me.IsDisposed OrElse Not Me.IsHandleCreated Then Return
+        If Me.InvokeRequired Then
+            Try
+                Me.BeginInvoke(New Action(Sub() ZWOCam_OutputStatusChanged(kind, state, detail)))
+            Catch ex As Exception
+            End Try
+            Return
+        End If
+
+        Dim isStream As Boolean = (kind = ClsZwoCamera.OutputKind.Stream)
+        ' OFFにした後に届いた通知は無視する
+        If Not If(isStream, ChkEnableStream.Checked, ChkRecord.Checked) Then Return
+
+        Dim lbl As ToolStripStatusLabel = If(isStream, LblStreamStatus, LblRecordStatus)
+        If state = ClsZwoCamera.OutputState.Failed Then
+            lbl.Text = If(isStream, "配信エラー (再試行中)", "録画エラー (再試行中)")
+            lbl.ForeColor = Color.Red
+            lbl.ToolTipText = detail & Environment.NewLine & "ログ: " & BasFunction.LogFolder
+        Else
+            lbl.Text = If(isStream, "配信中 (ON)", "録画中 (ON)")
+            lbl.ForeColor = Color.DarkGreen
+            lbl.ToolTipText = ""
+        End If
+    End Sub
+
+    ' ==========================================================
+    ' USB切断からの復帰で、カメラIDが変わった時の処理
+    ' ==========================================================
+    Private Sub ZWOCam_CameraIdChanged(newId As Integer)
+        If Me.IsDisposed OrElse Not Me.IsHandleCreated Then Return
+        If Me.InvokeRequired Then
+            Try
+                Me.BeginInvoke(New Action(Sub() ZWOCam_CameraIdChanged(newId)))
+            Catch ex As Exception
+            End Try
+            Return
+        End If
+
+        If CamID <> -1 Then CamID = newId
     End Sub
 
     ' ==========================================================

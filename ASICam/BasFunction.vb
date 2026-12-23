@@ -33,6 +33,39 @@ Module BasFunction
     ' 💡【追加】このアプリ自身が起動した mediamtx かどうか（他用途の mediamtx を誤って終了させないため）
     Public _rtspServerOwned As Boolean = False
 
+    ' ==========================================================
+    ' 動作ログ（無人運用中に何が起きたかを後から確認するため）
+    '   保存先: %LOCALAPPDATA%\ASICam\logs\ASICam_yyyyMMdd.log（30日で自動削除）
+    ' ==========================================================
+    Private Const LOG_KEEP_DAYS As Integer = 30
+    Private ReadOnly _logLock As New Object()
+    Private _lastLogCleanup As DateTime = DateTime.MinValue
+
+    Public ReadOnly Property LogFolder As String
+        Get
+            Return System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ASICam", "logs")
+        End Get
+    End Property
+
+    Public Sub WriteLog(message As String)
+        System.Diagnostics.Debug.WriteLine(message)
+        Try
+            SyncLock _logLock
+                System.IO.Directory.CreateDirectory(LogFolder)
+                If _lastLogCleanup.Date <> DateTime.Today Then
+                    _lastLogCleanup = DateTime.Today
+                    For Each oldLog In New System.IO.DirectoryInfo(LogFolder).GetFiles("ASICam_*.log")
+                        If oldLog.LastWriteTime < DateTime.Now.AddDays(-LOG_KEEP_DAYS) Then oldLog.Delete()
+                    Next
+                End If
+                Dim logPath As String = System.IO.Path.Combine(LogFolder, $"ASICam_{DateTime.Now:yyyyMMdd}.log")
+                System.IO.File.AppendAllText(logPath, $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {message}{Environment.NewLine}")
+            End SyncLock
+        Catch ex As Exception
+            ' ログが書けなくても録画・配信は続ける
+        End Try
+    End Sub
+
     ''' <summary>
     ''' OpenCVのMat形式（映像フレーム）をWindows FormsのPictureBoxで
     ''' 表示できるBitmap形式に変換します。
@@ -283,7 +316,8 @@ Module BasFunction
     ''' ソフトウェアエンコード（libx264）の引数
     ''' </summary>
     Public Function GetSoftwareEncoderArgs(fpsStr As String, gopSize As Integer) As String
-        Return $"-c:v libx264 -preset veryfast -tune zerolatency -crf 20 -b:v 8M -maxrate 8M -bufsize 4M -r {fpsStr} -g {gopSize} "
+        ' -pix_fmt yuv420p が無いと、BGR入力から High 4:4:4 で出力され、多くのブラウザ・再生機器で再生できない
+        Return $"-c:v libx264 -pix_fmt yuv420p -preset veryfast -tune zerolatency -crf 20 -b:v 8M -maxrate 8M -bufsize 4M -r {fpsStr} -g {gopSize} "
     End Function
 
     ''' <summary>
