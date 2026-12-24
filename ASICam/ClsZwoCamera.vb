@@ -274,11 +274,11 @@ Public Class ClsZwoCamera
             _camWidth = w
             _camHeight = h
             AllocateBuffer(_camWidth, _camHeight)
-            If wasCapturing Then StartCamera(_cameraId)
+            If wasCapturing Then RestartCapture()
             Return True
         End If
 
-        If wasCapturing AndAlso Not _isCapturing Then StartCamera(_cameraId)
+        If wasCapturing Then RestartCapture()
         Return False
     End Function
 
@@ -368,6 +368,16 @@ Public Class ClsZwoCamera
         End If
         Return False
     End Function
+
+    ''' <summary>
+    ''' 設定変更のために止めた撮影を再開する。失敗しても取得ループは動かし、映像停止の検知と自動復帰に任せる
+    ''' </summary>
+    Private Sub RestartCapture()
+        If StartCamera(_cameraId) Then Return
+        BasFunction.WriteLog("設定変更後に撮影を再開できませんでした。自動復帰を待ちます")
+        _isCapturing = True
+        _captureTask = Task.Run(AddressOf CaptureLoopWorker)
+    End Sub
 
     Public Sub StopCamera() Implements ICameraProvider.StopCamera
         If _cameraId >= 0 AndAlso _isCapturing Then

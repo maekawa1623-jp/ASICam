@@ -380,53 +380,58 @@ Module BasFunction
     End Sub
 
     ''' <summary>
-    ''' 有線LANを最優先、次点でWi-Fiのアドレスを自動取得します。
+    ''' 配信先URLに使う、このPCのIPv4アドレスを返す（見つからなければ 127.0.0.1）。
+    ''' 選ぶ順番は GetAddressRank を参照。
     ''' </summary>
     Public Function GetLocalIPAddress() As String
-        Dim wifiIP As String = ""
+        Dim bestIP As String = "127.0.0.1"
+        Dim bestRank As Integer = Integer.MaxValue
 
         Try
-            ' PCに存在するすべてのネットワークカード（インターフェース）を走査
-            Dim interfaces = System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces()
+            For Each ni In System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces()
+                If ni.OperationalStatus <> System.Net.NetworkInformation.OperationalStatus.Up Then Continue For
 
-            For Each ni In interfaces
-                ' 稼働状態（Up）かつ、ループバックや仮想回線（Tunnel等）を除外
-                If ni.OperationalStatus = System.Net.NetworkInformation.OperationalStatus.Up AndAlso
-               ni.NetworkInterfaceType <> System.Net.NetworkInformation.NetworkInterfaceType.Loopback AndAlso
-               ni.NetworkInterfaceType <> System.Net.NetworkInformation.NetworkInterfaceType.Tunnel Then
+                Dim isWired As Boolean = (ni.NetworkInterfaceType = System.Net.NetworkInformation.NetworkInterfaceType.Ethernet)
+                Dim isWifi As Boolean = (ni.NetworkInterfaceType = System.Net.NetworkInformation.NetworkInterfaceType.Wireless80211)
+                If Not isWired AndAlso Not isWifi Then Continue For
 
-                    ' そのネットワークカードに割り当てられているIPアドレス情報を取得
-                    Dim ipProps = ni.GetIPProperties()
-                    For Each unicast In ipProps.UnicastAddresses
-                        ' IPv4アドレスだけを対象にする
-                        If unicast.Address.AddressFamily = System.Net.Sockets.AddressFamily.InterNetwork Then
-                            Dim targetIP As String = unicast.Address.ToString()
+                Dim ipProps = ni.GetIPProperties()
+                Dim hasGateway As Boolean = ipProps.GatewayAddresses.Any(
+                    Function(g) g.Address.AddressFamily = System.Net.Sockets.AddressFamily.InterNetwork AndAlso
+                                Not g.Address.Equals(System.Net.IPAddress.Any))
+                Dim isVirtual As Boolean = IsVirtualAdapter(ni.Description)
 
-                            ' 💡【核心の優先判定】
-                            ' 有線LAN（Ethernet）だった場合は、それが大正解なのでその場で即確定！
-                            If ni.NetworkInterfaceType = System.Net.NetworkInformation.NetworkInterfaceType.Ethernet Then
-                                Return targetIP
-                            End If
+                For Each unicast In ipProps.UnicastAddresses
+                    If unicast.Address.AddressFamily <> System.Net.Sockets.AddressFamily.InterNetwork Then Continue For
 
-                            ' Wi-Fi（Wireless80211）だった場合は、一旦キープしておく（有線が見つからなかった時の保険）
-                            If ni.NetworkInterfaceType = System.Net.NetworkInformation.NetworkInterfaceType.Wireless80211 Then
-                                wifiIP = targetIP
-                            End If
-                        End If
-                    Next
-                End If
+                    Dim ip As String = unicast.Address.ToString()
+                    Dim rank As Integer = GetAddressRank(ip, hasGateway, isVirtual, isWired)
+                    If rank < bestRank Then
+                        bestRank = rank
+                        bestIP = ip
+                    End If
+                Next
             Next
         Catch ex As Exception
-            ' ネットワーク情報の取得エラー時はスルー
+            WriteLog("IPアドレスの取得中にエラーが発生しました: " & ex.Message)
         End Try
 
-        ' 有線LANが見つからず、Wi-Fiだけが繋がっていた場合はWi-Fiのアドレスを返す
-        If Not String.IsNullOrEmpty(wifiIP) Then
-            Return wifiIP
-        End If
+        Return bestIP
+    End Function
 
-        ' どちらもダメだった場合の最終防衛線
-        Return "127.0.0.1"
+    ''' <summary>
+    ''' アドレスの優先順位（小さいほど優先）。
+    ''' 1) 自動割り当て(169.254.x.x)でない  2) ゲートウェイがある  3) 仮想アダプタでない  4) 有線
+    ''' ゲートウェイを仮想かどうかより先に見るのは、Hyper-V の外部スイッチでは仮想側が実際のLANのアドレスを持つため。
+    ''' </summary>
+    Public Function GetAddressRank(ip As String, hasGateway As Boolean, isVirtual As Boolean, isWired As Boolean) As Integer
+        Return If(ip.StartsWith("169.254."), 8, 0) + If(hasGateway, 0, 4) + If(isVirtual, 2, 0) + If(isWired, 0, 1)
+    End Function
+
+    ''' <summary>アダプタの説明から、仮想マシンやVPNの仮想アダプタかどうかを判定する</summary>
+    Public Function IsVirtualAdapter(description As String) As Boolean
+        Dim keywords = {"virtual", "vmware", "hyper-v", "tap-", "wintun", "wireguard", "tailscale", "zerotier", "vpn"}
+        Return keywords.Any(Function(k) description.Contains(k, StringComparison.OrdinalIgnoreCase))
     End Function
 
     ' ==========================================================

@@ -330,7 +330,9 @@ Public Class FrmMain
             HookCameraEvents()
 
             ' ★ 結合直後にカメラの撮影（キャプチャループ）をスタートさせる！
-            ZWOCam.StartCamera(CamID)
+            If Not ZWOCam.StartCamera(CamID) Then
+                Throw New Exception("カメラの撮影を開始できませんでした。USBケーブルを挿し直して、もう一度接続してください。")
+            End If
 
             ' 3. ビニングリストの構築 (カメラの能力に合わせてCmbBinningを更新)
             CmbBinning.Items.Clear()
